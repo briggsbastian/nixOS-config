@@ -354,6 +354,12 @@
         # .partial invariant too. Not a VM test - it is a pure function from a
         # directory listing to a set of unlinks, so it runs in seconds.
         minecraft-prune = import ./tests/minecraft-prune.nix { inherit pkgs; };
+        # Two packs on hacktop, one allowed to run. Every guarantee that makes
+        # that safe fails silently when it regresses: two 12 GB heaps starting
+        # on a swapless box, a flip that a reboot quietly reverts, a nightly
+        # backup that keeps archiving the parked world under the wrong prefix.
+        # None of those are visible in an eval or a diff.
+        minecraft-swap = import ./tests/minecraft-swap.nix { inherit pkgs; };
         # fmt + lint gate. Fails on an unformatted tree -- the `style: nix fmt the
         # tree` commit is what makes it green (drop that commit and this goes red).
         formatting = treefmtEval.config.build.check self;
