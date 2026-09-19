@@ -225,7 +225,7 @@ State that isn't in the repo and would be lost on a reinstall:
 | step-ca root + intermediate | `mgmt:/var/lib/private/step-ca/` | Lose it and every device re-trusts. Auto-backed-up — **verify, don't assume** (below). |
 | SSH host keys | `/etc/ssh/ssh_host_*` | The sops identity; keep across re-images. |
 | sops secrets | `secrets/*.yaml` | Safe in git (encrypted). |
-| ATMons world | `hacktop:/srv/minecraft/atmons` | Players' work, and the only griefing rollback on an open server. Daily 04:00 local, quiesced, auto-verified monthly. |
+| Active Minecraft world | `hacktop:/srv/minecraft/<server>` | Players' work, and the only griefing rollback on an open server. Daily 04:00 local, quiesced, auto-verified monthly. Only the **active** pack's world is taken — the parked one is not changing. |
 
 `backup.nix` runs daily at 03:30: it streams `/var/lib/private/step-ca`,
 `/var/lib/mgmt-secrets` and — when NetBox is enabled — `/var/backup/postgresql`
@@ -261,7 +261,12 @@ listed it with the command above.
 
 Loki's data (`mgmt:/var/lib/loki`) isn't backed up; it refills from the journals.
 
-### The ATMons world
+### The active Minecraft world
+
+Only the **active** pack's world is backed up — the parked one is not changing,
+so there is nothing to capture. Archives are named `<server>-world-<ts>.tar.age`,
+and each world gets its own series and its own retention counts. A swap moves
+the job onto the new world with no config change.
 
 `hosts/lan/hacktop/minecraft-backup.nix` runs daily at 04:00 **local** time (not
 UTC — `time.timeZone` is `America/Los_Angeles`, and systemd calendar specs use
@@ -282,7 +287,7 @@ ssh deploy@192.168.1.26 cat /var/lib/node-exporter-textfile/minecraft_backup.pro
 ssh deploy@192.168.1.26 sudo systemctl start minecraft-backup-verify   # verify on demand
 
 # restore, on the desktop (stop the server first):
-age -d -i ~/.config/sops/age/keys.txt atmons-world-<ts>.tar.age | sudo tar -C /srv/minecraft -xv
+age -d -i ~/.config/sops/age/keys.txt <server>-world-<ts>.tar.age | sudo tar -C /srv/minecraft -xv
 ```
 
 Alerts: `MinecraftBackupStale`, `MinecraftBackupNotQuiesced`,
@@ -344,6 +349,8 @@ df -h /mnt/nas                                   # before
 ls -la /mnt/nas/_backups/minecraft/
 
 # DRY RUN FIRST. Deletes nothing; prints keep/WOULD DELETE for every archive.
+# One series at a time - the prefix is per world, so ATMons and Aeronautics
+# archives are pruned independently.
 minecraft-prune -n /mnt/nas/_backups/minecraft atmons-world 3 1 1
 
 # Read that list. Then, and only then:
@@ -367,15 +374,56 @@ sudo systemctl start minecraft-backup      # ~4 min: save-off is held for the wh
 journalctl -u minecraft-backup -o cat | grep '^prune:'
 ```
 
-## The ATMons Minecraft server
+## The Minecraft servers (ATMons / ATM10 Aeronautics)
 
-**The console is not a terminal.** It is a systemd FIFO
-(`/run/minecraft/atmons.stdin`), so `tmux attach` no longer exists:
+hacktop carries **two** modpack servers and runs **exactly one** at a time:
+
+| Pack | Server name | Unit | World |
+|---|---|---|---|
+| All the Mons (ATMons) | `atmons` | `minecraft-server-atmons` | `/srv/minecraft/atmons` |
+| ATM10 Aeronautics | `atm10aero` | `minecraft-server-atm10aero` | `/srv/minecraft/atm10aero` |
+
+### Swapping packs
 
 ```sh
-journalctl -fu minecraft-server-atmons     # read the console
-sudo mc-console send 'list'                # write to it
-sudo mc-console up                         # is it writable at all?
+ssh hacktop@192.168.1.26
+mc-active            # which pack is selected right now
+sudo aero-up         # switch to ATM10 Aeronautics
+sudo atmons-up       # switch back
+sudo aero-down       # stop it, and keep it stopped across reboots
+```
+
+No deploy is involved and the flip survives a reboot — the choice is runtime
+state in `/var/lib/minecraft/{active,autostart}`, seeded on a fresh box from
+`alcove.minecraft.default` and never overwritten afterwards. So a `colmena
+apply` will **not** revert a swap someone made by hand.
+
+`<alias>-up` does not stop the other server itself: systemd `Conflicts=` does,
+which means the guarantee still holds when someone bypasses the script and runs
+`systemctl start` by hand. That matters because each server takes a **fixed
+12 GB pre-touched heap**, CI on this box peaks near 9 GB, there are 31 GiB total
+and **no swap** — two servers up is not "slow", it is the OOM killer choosing
+between a game server, a CI job and sshd. `checks.x86_64-linux.minecraft-swap`
+is what keeps that true.
+
+Both packs listen on **25565** and only one is ever up, so a swap needs no
+change on cloud1 and no new port in anyone's client. Players do need the
+matching client pack from the CurseForge app, and a swap drops whoever is online.
+
+The backup, the nightly restart and `mc-console` all resolve their target
+through `mc-active`, so they follow a swap automatically. Substitute the active
+server name wherever `<server>` appears below.
+
+### The console
+
+**The console is not a terminal.** It is a systemd FIFO
+(`/run/minecraft/<server>.stdin`), so `tmux attach` no longer exists:
+
+```sh
+journalctl -fu minecraft-server-"$(mc-active)"   # read the console
+sudo mc-console send 'list'                      # write to the ACTIVE server
+sudo mc-console up                               # is it writable at all?
+sudo mc-console -s atmons up                     # target one explicitly
 ```
 
 **Never** write to that path with a shell redirect. If the socket unit happens to
@@ -384,14 +432,16 @@ and the socket then refuses to start — the server never comes back until someo
 removes it by hand. `mc-console` exists solely to make that impossible, and
 `checks.x86_64-linux.minecraft-console` keeps it that way.
 
-**Roles.** Policy lives in git (`hosts/lan/hacktop/atmons-ranks.nix`, generated
+**Roles (ATMons only — Aeronautics has none of this).** Policy lives in git
+(`hosts/lan/hacktop/atmons-ranks.nix`, generated
 into `world/serverconfig/ftbranks/ranks.snbt`); membership lives on the server.
 So `/ftbranks add <player> trusted` persists, but editing ranks in-game does not
 — the file is re-copied from the store on every start. `trusted` grants nothing
 in-world; it only unlocks `/color`.
 
 **Ops are declarative**, so in-game `/op` and `/deop` are reverted at the nightly
-restart — put operators in the `operators` attrset in `minecraft.nix` instead.
+restart — put operators in the `operators` attrset in `minecraft.nix` (ATMons) or
+`atm10aero.nix` (Aeronautics) instead. Both currently carry `br1gg_s` only.
 
 **Bans are not.** `nix-minecraft` only manages `banned-players.json` when
 `bannedPlayers` is non-empty, and it is unset, so in-game `/ban` writes that file
@@ -462,9 +512,9 @@ not. 1.1.1 → 1.2.0 removed nothing, which is why it was a safe one.
 **The NeoForge bump usually forces a `nix flake update nix-minecraft`, and that
 input controls the JVM.** Upstream now derives the JDK from
 `java_versions.getLatest`, so a routine bump moved the same NeoForge build from
-`openjdk-headless-21` to `openjdk-25`. `minecraft.nix` pins `jre_headless` back
-to `pkgs.jdk21_headless` for that reason — keep the pin, and check what actually
-landed rather than trusting it:
+`openjdk-headless-21` to `openjdk-25`. **Both** `minecraft.nix` and
+`atm10aero.nix` pin `jre_headless` back to `pkgs.jdk21_headless` for that reason
+— keep both pins, and check what actually landed rather than trusting them:
 
 ```sh
 nix derivation show -r "/etc/nixos#nixosConfigurations.hacktop.config.system.build.toplevel" \
@@ -482,12 +532,12 @@ or start it by hand first.
 The game server logs a **username**; cloud1 masquerades, so the address it sees
 is always `10.100.0.1`. The real client address exists at exactly one place: the
 `mc-conn` line cloud1's nftables writes as the connection crosses the forward
-hook, before the masquerade. Grafana → **ATMons - Security & Attribution** puts
+hook, before the masquerade. Grafana → **Minecraft - Security & Attribution** (uid still `atmons-security`) puts
 the two side by side for exactly this.
 
 ```sh
 # 1. when did they join?  (Loki, or on the box)
-{unit="minecraft-server-atmons.service"} |= `joined the game`
+{unit=~"minecraft-server-(atmons|atm10aero).service"} |= `joined the game`
 
 # 2. what connected around then?
 {host="cloud1"} |= `mc-conn `        # SRC=<real address>
@@ -531,9 +581,9 @@ sudo mc-console send 'spark profiler stop'
 `observable` is also installed and reports lag by entity/block.
 
 `spark` answers "what is slow *right now*". For a stall that already happened,
-the JVM writes a GC + safepoint log to `/var/log/minecraft-atmons/gc.log`
-(5 × 32 MB, rotated by the JVM, outside `/srv` so the nightly world backup does
-not sweep it up):
+the JVM writes a GC + safepoint log to `/var/log/minecraft-<server>/gc.log` —
+`minecraft-atmons` or `minecraft-atm10aero`, one per pack (5 × 32 MB, rotated by
+the JVM, outside `/srv` so the nightly world backup does not sweep it up):
 
 The files are `0660 minecraft:minecraft` (the unit's `UMask=0007`), so reading
 them needs `sudo` — and `deploy` has no passwordless sudo, so use `ssh -t` or
@@ -545,11 +595,13 @@ ssh -t deploy@192.168.1.26
 # every stop-the-world pause over 1s, GC-caused or not. Total: is in NANOseconds
 # — the legacy "application threads were stopped" line does not exist under
 # unified logging, don't grep for it.
+gclog=/var/log/minecraft-"$(mc-active)"/gc.log
+
 sudo awk -F'Total: ' '/Safepoint /{split($2,t," ");
-  if (t[1]+0 > 1e9) printf "%8.2f s  %s\n", t[1]/1e9, $0}' /var/log/minecraft-atmons/gc.log
+  if (t[1]+0 > 1e9) printf "%8.2f s  %s\n", t[1]/1e9, $0}' "$gclog"
 
 # heap occupancy either side of each collection — is it filling up over the day?
-sudo grep -E 'Pause (Young|Full)' /var/log/minecraft-atmons/gc.log | tail -40
+sudo grep -E 'Pause (Young|Full)' "$gclog" | tail -40
 ```
 
 Rotation is the JVM's own (`gc.log`, then `gc.log.0`…`gc.log.4`), and it starts
@@ -594,6 +646,9 @@ needs a mod. Written down so it is a known gap rather than a false sense of
 coverage.
 
 ## Cobblemon player data
+
+**ATMons only.** Cobblemon ships with ATMons, not with ATM10 Aeronautics, so
+every path in this section is deliberately `atmons` and stays that way.
 
 hacktop is a laptop with a dead battery: on 2026-08-04 11:09:48 it lost power at 3%
 with no ride-through. The journal stops mid-line — no shutdown sequence, no kernel

@@ -1,4 +1,5 @@
-# Off-box backup of the ATMons world - the only state on hacktop that a
+# Off-box backup of the ACTIVE Minecraft world - the only state on hacktop
+# that a
 # rebuild can't regenerate (mods/config are pinned store paths; the world is
 # players' work). The server is deliberately open to the internet, so this is
 # also the griefing/corruption recovery story: roll back to yesterday's world.
@@ -58,7 +59,7 @@
 #
 # Measure before deciding. On hacktop, as root, out of hours - this reads the
 # whole world and writes nothing:
-#   tar -cf - -C /srv/minecraft atmons | zstd -3 -T0 | wc -c
+#   tar -cf - -C /srv/minecraft "$(mc-active)" | zstd -3 -T0 | wc -c
 # Compare against minecraft_backup_size_bytes. Under ~15% it is not worth the
 # three costs above; over ~30% it probably is, as its own change.
 #
@@ -92,9 +93,9 @@
 #      cheapest place to close that hole, because it is the job that fills it.
 #
 # Restore (on the desktop, which holds the admin key; stop the server first):
-#   age -d -i ~/.config/sops/age/keys.txt atmons-world-<ts>.tar.age | tar -C /srv/minecraft -xv
+#   age -d -i ~/.config/sops/age/keys.txt <server>-world-<ts>.tar.age | tar -C /srv/minecraft -xv
 # Or on hacktop itself, with its host key:
-#   age -d -i /etc/ssh/ssh_host_ed25519_key atmons-world-<ts>.tar.age | tar -tvf -
+#   age -d -i /etc/ssh/ssh_host_ed25519_key <server>-world-<ts>.tar.age | tar -tvf -
 {
   config,
   pkgs,
@@ -106,15 +107,22 @@ let
   # Admin age recipient - PUBLIC, identical to the key in ../../../.sops.yaml.
   adminRecipient = "age16xrzea59hwrrwlccyu924e9ggraz7flgkh3grqpepdf2rhurry8s3hm5df";
   nasDir = "/mnt/nas/_backups/minecraft";
-  unit = "minecraft-server-atmons";
 
-  # One definition of the archive name, used to build the .partial, the final
-  # file, the verify job's glob and the pruner's glob. They MUST agree - a
-  # prefix that drifts between the writer and the pruner is a retention rule
-  # that silently matches nothing and keeps every archive forever, which on
-  # this NAS is how you get here again. When the second world lands it gets
-  # its own prefix and its own three counts, and reuses everything else.
-  archivePrefix = "atmons-world";
+  # The server, its unit and its archive prefix are all resolved at RUN time
+  # from minecraft-active.nix, because hacktop hosts two packs and the live one
+  # is chosen at runtime. Baking a name in here would mean that after a swap
+  # the nightly job kept tarring the parked world and filing it under the other
+  # pack's prefix - both silently.
+  mcActive = lib.getExe config.alcove.minecraft.activePackage;
+
+  # The archive name is "<server>-world", derived once at the top of each
+  # script below from $(mc-active) and then used to build the .partial, the
+  # final file, the verify job's glob and the pruner's glob. Those four MUST
+  # agree - a prefix that drifts between the writer and the pruner is a
+  # retention rule that silently matches nothing and keeps every archive
+  # forever, which on this NAS is how you get here again. Deriving all four
+  # from one shell variable per run is what keeps that true now that the
+  # prefix moves with the active pack.
 
   # Grandfather-father-son; see the header for the space and security
   # arithmetic and minecraft-prune.nix for the semantics. Upper bound on the
@@ -180,7 +188,7 @@ in
   };
 
   systemd.services.minecraft-backup = {
-    description = "Encrypted off-box backup of the ATMons world";
+    description = "Encrypted off-box backup of the active Minecraft world";
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
     unitConfig.RequiresMountsFor = [ "/mnt/nas" ];
@@ -204,6 +212,13 @@ in
       exec 9>${lockFile}
       flock 9
 
+      # Resolved once, under the lock, and used for the rest of the run: a swap
+      # cannot move the target out from under a backup already in flight.
+      server=$(${mcActive})
+      unit="minecraft-server-$server"
+      archivePrefix="$server-world"
+      echo "backing up $server"
+
       quiesced=0
       save_off_sent=0
 
@@ -217,7 +232,7 @@ in
 
       started_before=""
       if ${mcConsole} up; then
-        started_before=$(systemctl show ${unit} -p ExecMainStartTimestampMonotonic --value)
+        started_before=$(systemctl show "$unit" -p ExecMainStartTimestampMonotonic --value)
 
         # Everything the server prints after this point is fair game for the
         # flush check. Using a timestamp rather than a journal cursor keeps
@@ -233,7 +248,7 @@ in
         # take a while, but not forever, and we would rather take a
         # crash-consistent backup than skip a night.
         for _ in $(seq 1 120); do
-          if journalctl -u ${unit} --since "$flush_since" --no-pager -o cat 2>/dev/null \
+          if journalctl -u "$unit" --since "$flush_since" --no-pager -o cat 2>/dev/null \
              | grep -qa 'Saved the game'; then
             quiesced=1
             break
@@ -266,7 +281,7 @@ in
       # flock held above is what makes this safe: only one run exists at a
       # time, so no live writer owns any of these.
       find "${nasDir}" -maxdepth 1 -type f \
-        -name ".${archivePrefix}-*.tar.age.partial" -print -delete || true
+        -name ".$archivePrefix-*.tar.age.partial" -print -delete || true
 
       # Write to a dotted .partial first: a killed run must not leave a
       # truncated archive that looks valid, and retention must never be able
@@ -274,8 +289,8 @@ in
       # leading dot (shell globs skip dotfiles) and the .partial suffix
       # (outside the *.tar.age pattern) - and minecraft-prune.nix rejects both
       # again by hand. Change this name and you must change that file.
-      partial="${nasDir}/.${archivePrefix}-$ts.tar.age.partial"
-      final="${nasDir}/${archivePrefix}-$ts.tar.age"
+      partial="${nasDir}/.$archivePrefix-$ts.tar.age.partial"
+      final="${nasDir}/$archivePrefix-$ts.tar.age"
 
       # tar -> age streamed: the plaintext tarball never touches disk. Two
       # recipients: the admin key for real restores, hacktop's own host key so
@@ -294,7 +309,7 @@ in
       # to the console" - and MinecraftBackupNotQuiesced already says to read
       # this journal to find out which of the two it was.
       set +e
-      tar -cf - -C /srv/minecraft atmons \
+      tar -cf - -C /srv/minecraft "$server" \
         | age -r "${adminRecipient}" -R ${hostKeyPub} -o "$partial"
       pipe_status=(''${PIPESTATUS[@]})
       set -e
@@ -330,7 +345,7 @@ in
       # may straddle a full save. Still keep it - a possibly-torn backup beats
       # none - but do not claim it was quiesced.
       if [ -n "$started_before" ]; then
-        started_after=$(systemctl show ${unit} -p ExecMainStartTimestampMonotonic --value)
+        started_after=$(systemctl show "$unit" -p ExecMainStartTimestampMonotonic --value)
         if [ "$started_before" != "$started_after" ]; then
           echo "WARNING: server restarted mid-backup; archive may straddle a save" >&2
           quiesced=0
@@ -344,7 +359,7 @@ in
       # Retention. Runs AFTER the mv, never before: pruning first would, on
       # the night the tar fails, delete an old archive and write no new one.
       # Prints its whole decision to the journal, kept and deleted alike.
-      ${lib.getExe pruneArchives} "${nasDir}" "${archivePrefix}" \
+      ${lib.getExe pruneArchives} "${nasDir}" "$archivePrefix" \
         ${toString keepDaily} ${toString keepWeekly} ${toString keepMonthly}
 
       # What the retention set actually costs, and what is left to spend. Both
@@ -359,16 +374,16 @@ in
       install -d -m 0755 "${textfileDir}"
       metric=$(mktemp "${textfileDir}/.minecraft_backup.XXXXXX")
       {
-        echo "# HELP minecraft_backup_last_success_timestamp_seconds When the ATMons world backup last succeeded."
+        echo "# HELP minecraft_backup_last_success_timestamp_seconds When the active world backup last succeeded."
         echo "# TYPE minecraft_backup_last_success_timestamp_seconds gauge"
         echo "minecraft_backup_last_success_timestamp_seconds $(date +%s)"
         echo "# HELP minecraft_backup_quiesced Whether saving was flushed and paused for the last backup."
         echo "# TYPE minecraft_backup_quiesced gauge"
         echo "minecraft_backup_quiesced $quiesced"
-        echo "# HELP minecraft_backup_size_bytes Size of the last ATMons world archive."
+        echo "# HELP minecraft_backup_size_bytes Size of the last world archive."
         echo "# TYPE minecraft_backup_size_bytes gauge"
         echo "minecraft_backup_size_bytes $size"
-        echo "# HELP minecraft_backup_store_bytes Bytes the ATMons retention set occupies on the NAS."
+        echo "# HELP minecraft_backup_store_bytes Bytes the active world's retention set occupies on the NAS."
         echo "# TYPE minecraft_backup_store_bytes gauge"
         echo "minecraft_backup_store_bytes $store"
         echo "# HELP minecraft_backup_store_free_bytes Bytes free on the NAS share holding the world archives."
@@ -381,7 +396,7 @@ in
   };
 
   systemd.timers.minecraft-backup = {
-    description = "Daily ATMons world backup";
+    description = "Daily Minecraft world backup";
     wantedBy = [ "timers.target" ];
     timerConfig = {
       # LOCAL time (America/Los_Angeles, modules/common.nix) - systemd calendar
@@ -399,7 +414,7 @@ in
   # exercises the whole chain (NFS read, age decrypt, tar integrity) rather
   # than just asserting a file exists.
   systemd.services.minecraft-backup-verify = {
-    description = "Verify the newest ATMons world backup is decryptable and intact";
+    description = "Verify the newest Minecraft world backup is decryptable and intact";
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
     unitConfig.RequiresMountsFor = [ "/mnt/nas" ];
@@ -413,9 +428,16 @@ in
     script = ''
       set -euo pipefail
 
-      newest=$(ls -1t "${nasDir}"/${archivePrefix}-*.tar.age 2>/dev/null | head -1 || true)
+      # The active pack decides which archive series is verified. A swap
+      # therefore moves this job onto the new world's archives as soon as one
+      # exists - and until then it fails loudly rather than quietly verifying
+      # the parked pack's backup and reporting the fleet healthy.
+      server=$(${mcActive})
+      archivePrefix="$server-world"
+
+      newest=$(ls -1t "${nasDir}/$archivePrefix"-*.tar.age 2>/dev/null | head -1 || true)
       if [ -z "$newest" ]; then
-        echo "no archive to verify" >&2
+        echo "no $archivePrefix archive to verify" >&2
         exit 1
       fi
       echo "verifying $newest"
@@ -441,8 +463,8 @@ in
       # for a 371-mod world is every one of them. That is what failed this job
       # on 2026-09-01 and left the fleet unverified. A herestring has no
       # reader to race.
-      if ! grep -qa 'atmons/world/level.dat' <<<"$listing"; then
-        echo "decrypted fine but atmons/world/level.dat is missing - wrong directory archived?" >&2
+      if ! grep -qa "$server/world/level.dat" <<<"$listing"; then
+        echo "decrypted fine but $server/world/level.dat is missing - wrong directory archived?" >&2
         exit 1
       fi
       echo "verified: $count members, level.dat present"
@@ -460,7 +482,7 @@ in
   };
 
   systemd.timers.minecraft-backup-verify = {
-    description = "Monthly ATMons backup restore-verification";
+    description = "Monthly Minecraft backup restore-verification";
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnCalendar = "*-*-01 06:00:00";

@@ -1,9 +1,10 @@
 # hosts/lan/hacktop/mc-console.nix
 #
-# The only supported way to send a command to the ATMons server console.
+# The only supported way to send a command to a Minecraft server console on
+# this box.
 #
 # Since minecraft.nix switched to managementSystem.systemd-socket, the console
-# is a FIFO created by minecraft-server-atmons.socket. That makes one mistake
+# is a FIFO created by the server's .socket unit. That makes one mistake
 # catastrophic and easy: writing to it with a bare shell redirect
 #
 #   echo save-all > /run/minecraft/atmons.stdin      # DO NOT DO THIS
@@ -18,6 +19,13 @@
 # that the path is really a FIFO; `send` refuses unless `up`, and then writes
 # with dd conv=nocreat so that even if all three checks lie, the kernel will
 # not create a regular file.
+#
+# WHICH SERVER: hacktop hosts two packs and runs one at a time
+# (minecraft-active.nix). With no arguments this acts on whichever is currently
+# selected, resolved at run time via `mc-active` - so the nightly backup and
+# restart keep working across a swap without being redeployed. `-s <server>`
+# targets one explicitly, which is what you want when poking at the parked
+# pack; it is just as safe, since `up` still has to pass.
 {
   config,
   pkgs,
@@ -26,8 +34,16 @@
 }:
 
 let
-  fifo = "/run/minecraft/atmons.stdin";
-  unit = "minecraft-server-atmons";
+  # The FIFO path is `<runDir>/<server>.stdin`. Read from the nix-minecraft
+  # module rather than hardcoded, because upstream has already flagged that
+  # runDir is deprecated and its default may move - if it does, this follows it
+  # instead of silently pointing at a path nothing creates.
+  #
+  # The fallback is for the VM tests, which stand up fake servers and never
+  # import the nix-minecraft module at all. It is that module's own default, so
+  # on a real host the `or` branch is never taken.
+  runDir = config.services.minecraft-servers.runDir or "/run/minecraft";
+  mcActive = lib.getExe config.alcove.minecraft.activePackage;
 
   mcConsole = pkgs.writeShellApplication {
     name = "mc-console";
@@ -36,20 +52,32 @@ let
       pkgs.coreutils
     ];
     text = ''
-      fifo=${fifo}
-
       usage() {
-        echo "usage: mc-console up            - is the console writable?" >&2
-        echo "       mc-console send <words>  - send one command line" >&2
+        echo "usage: mc-console [-s <server>] up            - is the console writable?" >&2
+        echo "       mc-console [-s <server>] send <words>  - send one command line" >&2
+        echo "" >&2
+        echo "Without -s, acts on the server selected by mc-active." >&2
         exit 2
       }
+
+      server=""
+      if [ "''${1-}" = "-s" ]; then
+        shift
+        [ "$#" -ge 1 ] || usage
+        server=$1
+        shift
+      fi
+      [ -n "$server" ] || server=$(${mcActive})
+
+      unit="minecraft-server-$server"
+      fifo="${runDir}/$server.stdin"
 
       # All three conditions matter. The service can be active while the socket
       # is not (and vice versa), and the -p test is the one that actually
       # catches a regular file left behind by a stray redirect.
       console_up() {
-        systemctl is-active --quiet ${unit}.service || return 1
-        systemctl is-active --quiet ${unit}.socket || return 1
+        systemctl is-active --quiet "$unit".service || return 1
+        systemctl is-active --quiet "$unit".socket || return 1
         [ -p "$fifo" ] || return 1
       }
 
@@ -61,7 +89,7 @@ let
         shift
         [ "$#" -ge 1 ] || usage
         if ! console_up; then
-          echo "mc-console: console unavailable (service, socket, or FIFO missing)" >&2
+          echo "mc-console: console unavailable for $server (service, socket, or FIFO missing)" >&2
           exit 1
         fi
         # conv=nocreat drops O_CREAT, so a missing FIFO is an error rather than
@@ -86,7 +114,7 @@ in
     type = lib.types.package;
     readOnly = true;
     default = mcConsole;
-    description = "Helper for talking to the ATMons server console safely.";
+    description = "Helper for talking to a Minecraft server console safely.";
   };
 
   config.environment.systemPackages = [ mcConsole ];

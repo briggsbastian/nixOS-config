@@ -1,6 +1,8 @@
 # hosts/lan/hacktop/minecraft-restart.nix
 #
-# Nightly restart of the ATMons server, with in-game warnings.
+# Nightly restart of whichever Minecraft server is currently selected, with
+# in-game warnings. Which one that is comes from minecraft-active.nix at run
+# time; a server deliberately stopped with `<alias>-down` is left alone.
 #
 # Why: a 371-mod pack leaks. The server was sitting at 11.6 GB RSS after five
 # days against an 8 GB heap cap, and the fix for that in modded Minecraft is a
@@ -25,14 +27,18 @@
 }:
 
 let
-  unit = "minecraft-server-atmons";
+  # Resolved at RUN time, not here: hacktop hosts two packs and one is selected
+  # at runtime (minecraft-active.nix), so a unit name baked in at build time
+  # would keep restarting whichever pack happened to be active on the day this
+  # was last deployed.
+  mcActive = lib.getExe config.alcove.minecraft.activePackage;
   mcConsole = lib.getExe config.alcove.mcConsole.package;
   textfileDir = config.alcove.configRevision.textfileDir;
   lockFile = "/run/minecraft-maintenance.lock";
 in
 {
   systemd.services.minecraft-restart = {
-    description = "Nightly ATMons restart with in-game warnings";
+    description = "Nightly Minecraft restart with in-game warnings";
     path = [
       pkgs.coreutils
       pkgs.util-linux # flock
@@ -48,11 +54,25 @@ in
       exec 9>${lockFile}
       flock 9
 
+      unit="minecraft-server-$(${mcActive})"
+
+      # `<alias>-down` stops a server on purpose and records that it should
+      # stay down. `systemctl restart` STARTS a stopped unit, so without this
+      # guard the nightly timer would quietly resurrect a server someone
+      # deliberately parked - and on this box that means a 12 GB heap arriving
+      # unannounced next to a CI job. A crash-looping unit sits in `failed`,
+      # not `inactive`, so this still lets the recovery path below run.
+      if ! systemctl is-active --quiet "$unit".service \
+         && ! systemctl is-failed --quiet "$unit".service; then
+        echo "$unit is stopped - leaving it that way"
+        exit 0
+      fi
+
       # If the pack is crash-looping the unit parks in `failed` and a plain
       # restart refuses. Clearing it first turns this job into one recovery
       # attempt per night, which is usually how a wedged server gets noticed
       # and fixed before morning.
-      systemctl reset-failed ${unit}.service ${unit}.socket 2>/dev/null || true
+      systemctl reset-failed "$unit".service "$unit".socket 2>/dev/null || true
 
       if ${mcConsole} up; then
         for warning in "15 minutes" "5 minutes" "1 minute"; do
@@ -72,7 +92,7 @@ in
 
       # nix-minecraft's ExecStop sends `stop` and waits for the JVM to exit, so
       # the world is saved properly; TimeoutStopSec is 1min15s.
-      systemctl restart ${unit}.service
+      systemctl restart "$unit".service
 
       # A restart that brings the server back into a crash loop is worse than
       # no restart, so do not report success until it is actually serving.
@@ -80,7 +100,7 @@ in
       # loudly here is what makes SystemdUnitFailed fire.
       started=$(date '+%Y-%m-%d %H:%M:%S')
       for _ in $(seq 1 120); do
-        if journalctl -u ${unit} --since "$started" --no-pager -o cat 2>/dev/null \
+        if journalctl -u "$unit" --since "$started" --no-pager -o cat 2>/dev/null \
            | grep -qa 'For help, type'; then
           echo "server is back up"
           install -d -m 0755 "${textfileDir}"
@@ -103,7 +123,7 @@ in
   };
 
   systemd.timers.minecraft-restart = {
-    description = "Nightly ATMons restart";
+    description = "Nightly Minecraft restart";
     wantedBy = [ "timers.target" ];
     timerConfig = {
       # 04:45 LOCAL (America/Los_Angeles, modules/common.nix) plus the ~15

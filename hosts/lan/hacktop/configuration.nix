@@ -16,6 +16,8 @@
     ./hardware-configuration.nix
     ./forgejo-runner.nix
     ./minecraft.nix
+    ./atm10aero.nix
+    ./minecraft-active.nix
     ./mc-console.nix
     ./minecraft-backup.nix
     ./minecraft-restart.nix
@@ -100,6 +102,23 @@
   };
 
   nixpkgs.config.allowUnfree = true;
+
+  # --- Minecraft: two packs, one running ------------------------------------
+  # Both servers are built and on disk; exactly one runs at a time (12 GB heap
+  # each, CI sharing the box, no swap - see minecraft-active.nix). Flip between
+  # them at runtime with `atmons-up` / `aero-up`, which needs no deploy and
+  # survives a reboot. `mc-active` prints which one is current.
+  #
+  # `default` is only the seed for a freshly installed host: the live choice is
+  # runtime state under /var/lib/minecraft, so redeploying never reverts a flip
+  # someone made by hand.
+  alcove.minecraft = {
+    servers = {
+      atmons = "atmons";
+      aero = "atm10aero";
+    };
+    default = "atmons";
+  };
 
   # --- User ------------------------------------------------------------------
   # The admin login is `briggs` (modules/users.nix, uid 1000), replacing the old

@@ -29,9 +29,20 @@ pkgs.testers.runNixOSTest {
     {
       imports = [
         ../modules/config-revision.nix
+        ../hosts/lan/hacktop/minecraft-active.nix
         ../hosts/lan/hacktop/mc-console.nix
         ../hosts/lan/hacktop/minecraft-backup.nix
       ];
+
+      # mc-console and the backup resolve their target server through
+      # `mc-active` now, so the switch module has to be present for them to
+      # evaluate at all. ONE server here on purpose: this test is about the
+      # FIFO hazard, and a second entry would drag in a second fake server for
+      # no benefit. The two-server behaviour is tests/minecraft-swap.nix.
+      alcove.minecraft = {
+        servers.atmons = "atmons";
+        default = "atmons";
+      };
 
       # Same mkVMOverride reasoning as tests/mgmt-backup.nix: the qemu-vm module
       # applies priority 10 to `fileSystems`, outranking mkForce, so the real

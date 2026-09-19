@@ -90,7 +90,9 @@ in
     package = pkgs.neoforgeServers.neoforge-1_21_1-21_1_250.override {
       jre_headless = pkgs.jdk21_headless;
     };
-    openFirewall = true; # 25565/tcp - same port as ATMons, only one ever runs
+    # Same port as ATMons, and only one of them is ever up. Opened centrally by
+    # minecraft-active.nix - see the matching note in minecraft.nix.
+    openFirewall = false;
 
     # Console to the journal (and on to Loki via the Alloy agent) rather than a
     # tmux pane systemd never sees. Read it with

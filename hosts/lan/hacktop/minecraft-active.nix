@@ -71,10 +71,24 @@ let
       if [ -r ${activeFile} ]; then
         value=$(tr -d '[:space:]' < ${activeFile})
       fi
-      case " ${lib.concatStringsSep " " serverNames} " in
+
+      # Validate against the managed set. A hand-edited or truncated state file
+      # must not be echoed back to callers - the backup would tar a directory
+      # that does not exist, and mc-console would resolve a unit that is not
+      # there. Anything unrecognised degrades to the declared default.
+      #
+      # Written as a substring match on a variable rather than a `for` loop or a
+      # literal `case` subject: shellcheck rejects both of those, and it rejects
+      # them depending on HOW MANY servers are configured (SC2043 for a one-item
+      # loop, SC2194 for a constant case word), so this has to be a shape that
+      # is valid for any size of set. The sentinel spaces are what stop one
+      # server name matching inside another.
+      known=" ${lib.concatStringsSep " " serverNames} "
+      case "$known" in
         *" $value "*) ;;
         *) value=${cfg.default} ;;
       esac
+
       printf '%s\n' "$value"
     '';
   };
@@ -231,6 +245,17 @@ in
 
     environment.systemPackages = [ mcActive ] ++ upDownPackages;
 
+    # 25565/tcp, opened once for whichever server is running rather than by
+    # each of them. Both set `openFirewall = false`: nix-minecraft asserts that
+    # no two servers carrying that flag share a port, because upstream has no
+    # concept of servers that are mutually exclusive by construction.
+    #
+    # LAN reaches this directly; remote players arrive over the WireGuard
+    # tunnel from cloud1 (wg-proxy.nix), which DNATs its public 24799 to
+    # 10.100.0.2:25565 here. Keeping both packs on 25565 is what lets a swap
+    # need no change on cloud1 and no new port in anyone's client.
+    networking.firewall.allowedTCPPorts = [ 25565 ];
+
     # `f` writes its argument only when it creates the file, so this seeds a new
     # box and never overwrites a live choice on redeploy.
     systemd.tmpfiles.rules = [
@@ -247,42 +272,50 @@ in
     # A Conflicts-driven stop is an ordinary clean stop, so nix-minecraft's
     # `Restart=always` does not fight it. Each server's .socket is PartOf its
     # own .service and so follows it down without needing its own pairing.
-    systemd.services = lib.genAttrs (map unitOf serverNames) (unit: {
-      conflicts = map unitOf (lib.filter (n: unitOf n != unit) serverNames);
-    });
+    systemd.services =
+      lib.listToAttrs (
+        map (name: {
+          name = unitOf name;
+          # NixOS validates these against the unit-name pattern, so the `.service`
+          # suffix is required - a bare unit name is rejected at eval.
+          value.conflicts = map (n: "${unitOf n}.service") (lib.filter (n: n != name) serverNames);
+        }) serverNames
+      )
+      // {
+        # What makes a runtime flip survive a reboot. Both servers have
+        # autoStart = false, so nothing has a `WantedBy=multi-user.target` of its
+        # own; this unit reads the state files and starts the one that should
+        # be up.
+        minecraft-active = {
+          description = "Start the selected Minecraft server";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network-online.target" ];
+          wants = [ "network-online.target" ];
+          path = [
+            pkgs.coreutils
+            pkgs.systemd
+          ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+          };
+          script = ''
+            autostart=yes
+            if [ -r ${autostartFile} ]; then
+              autostart=$(tr -d '[:space:]' < ${autostartFile})
+            fi
 
-    # What makes a runtime flip survive a reboot. Both servers have
-    # autoStart = false, so nothing has a `WantedBy=multi-user.target` of its
-    # own; this unit reads the state files and starts the one that should be up.
-    systemd.services.minecraft-active = {
-      description = "Start the selected Minecraft server";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
-      path = [
-        pkgs.coreutils
-        pkgs.systemd
-      ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
+            if [ "$autostart" != yes ]; then
+              echo "autostart is '$autostart' - leaving all Minecraft servers stopped"
+              exit 0
+            fi
+
+            server=$(${lib.getExe mcActive})
+            echo "starting minecraft-server-$server"
+            systemctl start "minecraft-server-$server.socket"
+            systemctl start "minecraft-server-$server.service"
+          '';
+        };
       };
-      script = ''
-        autostart=yes
-        if [ -r ${autostartFile} ]; then
-          autostart=$(tr -d '[:space:]' < ${autostartFile})
-        fi
-
-        if [ "$autostart" != yes ]; then
-          echo "autostart is '$autostart' - leaving all Minecraft servers stopped"
-          exit 0
-        fi
-
-        server=$(${lib.getExe mcActive})
-        echo "starting minecraft-server-$server"
-        systemctl start "minecraft-server-$server.socket"
-        systemctl start "minecraft-server-$server.service"
-      '';
-    };
   };
 }

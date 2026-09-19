@@ -99,6 +99,12 @@ in
 
     servers.atmons = {
       enable = true;
+
+      # Never started by systemd's boot target. minecraft-active.nix decides
+      # which of the two packs on this box comes up, and its `Conflicts=` makes
+      # two-at-once impossible. A `true` here would mean ATMons and Aeronautics
+      # racing for 25565 and 24 GB of heap on a box with no swap.
+      autoStart = false;
       # Pin the exact loader build the pack ships (see startserver.sh in the zip).
       #
       # The `override` pins the JVM, and is load-bearing - do not drop it as
@@ -119,7 +125,13 @@ in
       package = pkgs.neoforgeServers.neoforge-1_21_1-21_1_248.override {
         jre_headless = pkgs.jdk21_headless;
       };
-      openFirewall = true; # 25565/tcp - LAN only, hacktop is behind NAT
+      # 25565 is opened once by minecraft-active.nix, not here. Both servers
+      # listen on the same port (only one is ever up), and nix-minecraft
+      # asserts that no two servers with `openFirewall` share one - it has no
+      # notion of mutual exclusion. Opening it centrally also says the true
+      # thing: the port belongs to "the Minecraft server on this box",
+      # whichever pack that currently is.
+      openFirewall = false;
 
       # nix-minecraft defaults to tmux, which parks the console in a pane
       # systemd never sees: `journalctl -u minecraft-server-atmons` showed only
