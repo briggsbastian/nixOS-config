@@ -594,13 +594,20 @@ in
           # Threshold from measurement, not taste: the live server produced ~8
           # of these in 4h of uptime, clustered around startup and player
           # joins, worst case 8.7s behind. >10 inside 15m is a stall storm.
+          #
+          # The unit selector is a REGEX because hacktop hosts two packs and
+          # runs one at a time (its minecraft-active.nix). Matching only
+          # `atmons` would mean these two rules silently stop covering the
+          # server the moment someone runs `aero-up` - alerting that looks
+          # healthy because it is watching a unit that is not running. Add a
+          # new pack here whenever one is added there.
           - alert: MinecraftTickLag
             expr: |
-              sum(count_over_time({unit="minecraft-server-atmons.service"} |= `Can't keep up` [15m])) > 10
+              sum(count_over_time({unit=~"minecraft-server-(atmons|atm10aero).service"} |= `Can't keep up` [15m])) > 10
             for: 0m
             labels: { severity: warning }
             annotations:
-              summary: "ATMons server is repeatedly failing to keep up"
+              summary: "Minecraft server is repeatedly failing to keep up"
               description: "{{ $value }} tick-lag warnings in 15m. Run `spark tps` and `spark profiler start` on the console to find the cause."
 
           # Matches the vanilla crash line specifically. Deliberately NOT a
@@ -609,12 +616,12 @@ in
           # every restart and be muted within a week.
           - alert: MinecraftServerCrash
             expr: |
-              sum(count_over_time({unit="minecraft-server-atmons.service"} |= `Encountered an unexpected exception` [10m])) > 0
+              sum(count_over_time({unit=~"minecraft-server-(atmons|atm10aero).service"} |= `Encountered an unexpected exception` [10m])) > 0
             for: 0m
             labels: { severity: critical }
             annotations:
-              summary: "ATMons server hit an unhandled exception"
-              description: "The server logged a crash. journalctl -u minecraft-server-atmons on hacktop has the trace - it survives the process now that the console goes to the journal."
+              summary: "Minecraft server hit an unhandled exception"
+              description: "The server logged a crash. journalctl -u minecraft-server-$(mc-active) on hacktop has the trace - it survives the process now that the console goes to the journal."
   '';
 
   # Grafana's DB encryption key. Grafana 13 (nixos-26.05) dropped the module's
@@ -662,6 +669,13 @@ in
     # existing alert rule above plus the trends behind them. siem-lite.nix
     # provisions its own (Loki) dashboards under a separate "siem-lite"
     # provider; this one is Prometheus-only and mgmt-specific.
+    #
+    # NOTE on metrics-dashboards/atmons-security.json: the dashboard is titled
+    # "Minecraft - Security & Attribution" and its queries cover both packs on
+    # hacktop, but its FILENAME and its `uid` are still `atmons-security`. The
+    # uid is deliberate - it is what saved links and bookmarks resolve against,
+    # so renaming it breaks them for no gain. The filename just tracks the uid.
+    # Do not "tidy" either to match the title.
     provision.dashboards.settings.providers = [
       {
         name = "metrics";
