@@ -20,6 +20,7 @@
     age # decrypt backups (see MAINTENANCE.md)
     efibootmgr # one-shot boot into Windows: see reboot-windows alias in zsh.nix
     obs-studio
+    sox # `rec` for Claude Code /voice dictation
     obsidian
     # python3 + psutil/pywinctl/typing-extensions: PTY backend for the Obsidian "Terminal" plugin
     (python3.withPackages (

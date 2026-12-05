@@ -1,19 +1,17 @@
-"""deckd: a small declarative Stream Deck daemon.
+"""deckd-session: the desktop-session half of deckd (a systemd user service).
 
-The whole deck (pages, keys, labels, actions) comes from one JSON file that
-Nix generates (see ../deckd.nix). There is no GUI and no state of its own: a
-rebuild + service restart is how you change it.
+The deck itself belongs to deckd-gate (gate.py), a separate system user, so
+this process can't open it. Instead it connects to the gate's session.sock:
 
-Three long-lived connections, each retried forever on its own:
-  - the deck, over USB HID (python-elgato-streamdeck / hidapi)
-  - OBS, over obs-websocket v5
+  gate -> agent  {"action": {...}}   a key was pressed; do it here
+  agent -> gate  {"state": {...}}    app state, so the gate can light keys
+
+It keeps the connections that need the user's session:
+  - OBS, over obs-websocket v5 (password read from OBS's own config)
   - Discord, over its local RPC socket ($XDG_RUNTIME_DIR/discord-ipc-N)
+and runs exec / audio actions as the user.
 
-OBS and Discord events (scene changed, recording started, muted ...) drive
-which keys are drawn "active", so the deck reflects the apps even when you
-change things inside the apps themselves.
-
-Usage: deckd.py <config.json>
+Usage: session.py <config.json>
 """
 
 import asyncio
@@ -33,18 +31,14 @@ import urllib.request
 import uuid
 
 import websockets
-from PIL import Image, ImageDraw, ImageFont
-from StreamDeck.DeviceManager import DeviceManager
-from StreamDeck.ImageHelpers import PILHelper
 
-log = logging.getLogger("deckd")
+log = logging.getLogger("deckd-session")
 
 # obs-websocket v5 opcodes and event subscription bits.
 OP_HELLO, OP_IDENTIFY, OP_IDENTIFIED = 0, 1, 2
 OP_EVENT, OP_REQUEST, OP_RESPONSE = 5, 6, 7
 SUB_GENERAL, SUB_SCENES, SUB_INPUTS, SUB_OUTPUTS = 1, 4, 8, 64
 
-OBS_ACTIONS = {"obs-scene", "obs-record", "obs-stream", "obs-mute", "obs-request"}
 DISCORD_ACTIONS = {"discord-mute", "discord-deafen"}
 
 
@@ -386,59 +380,85 @@ class Obs:
                 self.on_event(msg["d"]["eventType"], msg["d"].get("eventData") or {})
 
 
-class Deck:
-    """Owns the physical deck: (re)attach, draw pages, dispatch presses."""
+class Agent:
+    """Runs session-side actions and reports app state to the gate."""
 
     def __init__(self, cfg, loop):
         self.cfg = cfg
         self.loop = loop
-        self.deck = None
-        self.page = cfg["startPage"]
-        self.pressed = set()
+        self.sock = cfg.get("runDir", "/run/deckd") + "/session.sock"
+        self.writer = None
         self.obs = Obs(cfg.get("obs", {}), self.on_obs_event, self.on_obs_state)
-        self.discord = Discord(
-            cfg.get("discord", {}), self.on_discord_event, self.on_discord_state
-        )
-        # What OBS currently says; drives "active" key styling.
-        self.state = {"scene": None, "record": False, "stream": False, "muted": {}}
-        self.voice = {"mute": False, "deaf": False}  # Discord's own buttons
-        self.font_path = cfg["font"]
-        self._image_cache = {}
+        self.discord = Discord(cfg.get("discord", {}), self.on_discord_event, self.on_discord_state)
+        self.state = {
+            "obs": False, "discord": False,
+            "scene": None, "record": False, "stream": False, "muted": {},
+            "voice": {"mute": False, "deaf": False},
+            "sink": None,
+        }
 
-    # ---------- OBS side ----------
+    def actions(self):
+        for page in self.cfg["pages"].values():
+            for spec in page:
+                if spec and spec.get("action"):
+                    yield spec["action"]
+
+    # ---------- reporting ----------
+
+    def push(self):
+        if not self.writer:
+            return
+        try:
+            self.writer.write((json.dumps({"state": self.state}) + "\n").encode())
+        except (ConnectionError, OSError):
+            pass
+
+    async def run_gate_link(self):
+        while True:
+            try:
+                reader, self.writer = await asyncio.open_unix_connection(self.sock)
+                log.info("connected to gate")
+                self.push()
+                async for line in reader:
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if "action" in msg:
+                        self.loop.create_task(self.run_action(msg["action"]))
+            except (OSError, ConnectionError) as e:
+                log.debug("gate link: %s", e)
+            if self.writer:
+                log.info("gate link lost")
+                self.writer = None
+            await asyncio.sleep(3)
+
+    # ---------- OBS ----------
 
     def on_obs_state(self, up):
+        self.state["obs"] = up
         if up:
             self.loop.create_task(self.sync_obs())
         else:
             self.state.update(scene=None, record=False, stream=False, muted={})
-        self.redraw()
+        self.push()
 
     async def sync_obs(self):
-        """Pull initial state right after connecting."""
         try:
             scene = await self.obs.request("GetCurrentProgramScene")
-            self.state["scene"] = scene.get("sceneName") or scene.get(
-                "currentProgramSceneName"
-            )
-            self.state["record"] = (await self.obs.request("GetRecordStatus"))[
-                "outputActive"
-            ]
-            self.state["stream"] = (await self.obs.request("GetStreamStatus"))[
-                "outputActive"
-            ]
-            for spec in self.all_keys():
-                act = spec.get("action", {})
+            self.state["scene"] = scene.get("sceneName") or scene.get("currentProgramSceneName")
+            self.state["record"] = (await self.obs.request("GetRecordStatus"))["outputActive"]
+            self.state["stream"] = (await self.obs.request("GetStreamStatus"))["outputActive"]
+            for act in self.actions():
                 if act.get("type") == "obs-mute":
-                    name = act["input"]
                     try:
-                        r = await self.obs.request("GetInputMute", {"inputName": name})
-                        self.state["muted"][name] = r["inputMuted"]
+                        r = await self.obs.request("GetInputMute", {"inputName": act["input"]})
+                        self.state["muted"][act["input"]] = r["inputMuted"]
                     except RuntimeError as e:
                         log.warning("%s", e)
         except (ConnectionError, RuntimeError, asyncio.TimeoutError) as e:
             log.warning("OBS sync failed: %s", e)
-        self.redraw()
+        self.push()
 
     def on_obs_event(self, etype, data):
         if etype == "CurrentProgramSceneChanged":
@@ -449,166 +469,69 @@ class Deck:
             self.state["stream"] = data.get("outputActive", False)
         elif etype == "InputMuteStateChanged":
             self.state["muted"][data["inputName"]] = data["inputMuted"]
-        elif etype == "ExitStarted":
-            log.info("OBS is shutting down")
         else:
             return
         log.info("OBS %s %s", etype, data)
-        self.redraw()
+        self.push()
 
-    # ---------- Discord side ----------
+    # ---------- Discord ----------
 
     def on_discord_state(self, up):
+        self.state["discord"] = up
         if not up:
-            self.voice = {"mute": False, "deaf": False}
-        self.redraw()
+            self.state["voice"] = {"mute": False, "deaf": False}
+        self.push()
 
     def on_discord_event(self, evt, data):
         if evt != "VOICE_SETTINGS_UPDATE":
             return
         new = {"mute": bool(data.get("mute")), "deaf": bool(data.get("deaf"))}
-        if new != self.voice:
+        if new != self.state["voice"]:
             log.info("Discord voice %s", new)
-            self.voice = new
-            self.redraw()
+            self.state["voice"] = new
+            self.push()
 
-    # ---------- config helpers ----------
+    # ---------- audio (PipeWire) ----------
 
-    def all_keys(self):
-        for page in self.cfg["pages"].values():
-            for spec in page:
-                if spec:
-                    yield spec
-
-    def key_spec(self, idx):
-        keys = self.cfg["pages"][self.page]
-        return keys[idx] if idx < len(keys) else None
-
-    def is_active(self, spec):
-        act = spec.get("action") or {}
-        t = act.get("type")
-        if t == "obs-scene":
-            return self.state["scene"] == act["scene"]
-        if t == "obs-record":
-            return self.state["record"]
-        if t == "obs-stream":
-            return self.state["stream"]
-        if t == "obs-mute":
-            return self.state["muted"].get(act["input"], False)
-        if t == "discord-mute":
-            return self.voice["mute"]
-        if t == "discord-deafen":
-            return self.voice["deaf"]
-        if t == "page":
-            return act["page"] == self.page
-        return False
-
-    # ---------- drawing ----------
-
-    def render(self, spec, pressed):
-        style = dict(self.cfg.get("style", {}))
-        active = self.is_active(spec)
-        t = (spec.get("action") or {}).get("type")
-        offline = (t in OBS_ACTIONS and not self.obs.connected) or (
-            t in DISCORD_ACTIONS and not self.discord.connected
+    async def pw_nodes(self):
+        proc = await asyncio.create_subprocess_exec(
+            "pw-dump", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
         )
-        bg = spec.get("color", style.get("color", "#1e1e2e"))
-        fg = spec.get("textColor", style.get("textColor", "#cdd6f4"))
-        if active:
-            bg = spec.get("activeColor", style.get("activeColor", "#a6e3a1"))
-            fg = spec.get("activeTextColor", style.get("activeTextColor", "#11111b"))
-        if offline:
-            bg, fg = "#181825", "#585b70"
-        label = spec.get("label", "")
-        if active and "activeLabel" in spec:
-            label = spec["activeLabel"]
+        out, _ = await proc.communicate()
+        return json.loads(out or b"[]")
 
-        key = (bg, fg, label, spec.get("icon"), pressed)
-        if key in self._image_cache:
-            return self._image_cache[key]
-
-        img = PILHelper.create_key_image(self.deck, background=bg)
-        w, h = img.size
-        draw = ImageDraw.Draw(img)
-        icon = spec.get("icon")
-        text_top = 0
-        if icon:
+    async def watch_sink(self):
+        """Track the default output so audio-sink keys can light up."""
+        wanted = any(a.get("type") == "audio-sink" for a in self.actions())
+        while wanted:
             try:
-                ic = Image.open(icon).convert("RGBA")
-                box = int(h * (0.62 if label else 0.9))
-                ic.thumbnail((box, box))
-                img.paste(ic, ((w - ic.width) // 2, 4), ic)
-                text_top = 4 + ic.height
-            except OSError as e:
-                log.warning("icon %s: %s", icon, e)
-        if label:
-            self._draw_label(draw, label, fg, w, h, text_top)
-        if pressed:
-            draw.rectangle((0, 0, w - 1, h - 1), outline=fg, width=4)
-        native = PILHelper.to_native_key_format(self.deck, img)
-        self._image_cache[key] = native
-        return native
+                sink = None
+                for obj in await self.pw_nodes():
+                    if obj.get("type") == "PipeWire:Interface:Metadata" and (
+                        obj.get("props", {}).get("metadata.name") == "default"
+                    ):
+                        for m in obj.get("metadata", []):
+                            if m.get("key") == "default.audio.sink":
+                                v = m.get("value")
+                                sink = v.get("name") if isinstance(v, dict) else None
+                if sink != self.state["sink"]:
+                    self.state["sink"] = sink
+                    self.push()
+            except (OSError, ValueError) as e:
+                log.debug("pw-dump: %s", e)
+            await asyncio.sleep(3)
 
-    def _draw_label(self, draw, label, fg, w, h, top):
-        lines = label.split("\n")
-        avail_h = h - top - 6
-        size = int(self.cfg.get("style", {}).get("fontSize", 16))
-        while size > 8:
-            font = ImageFont.truetype(self.font_path, size)
-            widths = [draw.textlength(line, font=font) for line in lines]
-            line_h = size + 2
-            if max(widths) <= w - 6 and line_h * len(lines) <= avail_h:
-                break
-            size -= 1
-        total = line_h * len(lines)
-        y = top + (avail_h - total) // 2 + 3
-        for line in lines:
-            draw.text((w / 2, y), line, font=font, fill=fg, anchor="ma")
-            y += line_h
+    async def set_sink(self, name):
+        for obj in await self.pw_nodes():
+            props = (obj.get("info") or {}).get("props") or {}
+            if props.get("node.name") == name:
+                await (await asyncio.create_subprocess_exec("wpctl", "set-default", str(obj["id"]))).wait()
+                self.state["sink"] = name
+                self.push()
+                return
+        raise RuntimeError(f"no PipeWire node named {name!r}")
 
-    def redraw(self):
-        if not self.deck:
-            return
-        try:
-            with self.deck:
-                for idx in range(self.deck.key_count()):
-                    spec = self.key_spec(idx)
-                    if spec:
-                        self.deck.set_key_image(
-                            idx, self.render(spec, idx in self.pressed)
-                        )
-                    else:
-                        self.deck.set_key_image(idx, None)
-        except Exception as e:  # transport errors mid-unplug
-            log.warning("draw failed: %s", e)
-
-    # ---------- presses ----------
-
-    def on_key(self, _deck, idx, down):
-        # Called on the library's reader thread: hop to the event loop.
-        self.loop.call_soon_threadsafe(self._on_key, idx, down)
-
-    def _on_key(self, idx, down):
-        if down:
-            self.pressed.add(idx)
-        else:
-            self.pressed.discard(idx)
-        spec = self.key_spec(idx)
-        if not spec:
-            return
-        self.redraw_key(idx)
-        if down:
-            self.loop.create_task(self.run_action(spec.get("action") or {}))
-
-    def redraw_key(self, idx):
-        spec = self.key_spec(idx)
-        if not (self.deck and spec):
-            return
-        try:
-            with self.deck:
-                self.deck.set_key_image(idx, self.render(spec, idx in self.pressed))
-        except Exception as e:
-            log.warning("draw failed: %s", e)
+    # ---------- actions ----------
 
     async def run_action(self, act):
         t = act.get("type")
@@ -629,104 +552,41 @@ class Deck:
                     self.discord.kick.set()  # retry a dismissed Authorize
                     raise ConnectionError("Discord not connected")
                 field = "mute" if t == "discord-mute" else "deaf"
-                await self.discord.command(
-                    "SET_VOICE_SETTINGS", {field: not self.voice[field]}
-                )
+                await self.discord.command("SET_VOICE_SETTINGS", {field: not self.state["voice"][field]})
+            elif t == "audio-sink":
+                await self.set_sink(act["sink"])
             elif t == "exec":
                 subprocess.Popen(
-                    act["argv"],
-                    start_new_session=True,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    act["argv"], start_new_session=True, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
-            elif t == "page":
-                self.page = act["page"]
-                self.pressed.clear()
-                self.redraw()
-            elif t:
+            else:
                 log.warning("unknown action type %r", t)
         except (ConnectionError, RuntimeError, asyncio.TimeoutError, OSError) as e:
             log.warning("action %s failed: %s", t, e)
-
-    # ---------- device lifecycle ----------
-
-    def attach(self):
-        serial_want = self.cfg.get("serial")
-        for d in DeviceManager().enumerate():
-            if not d.is_visual():
-                continue
-            try:
-                d.open()
-            except Exception as e:
-                log.debug("open failed: %s", e)
-                continue
-            serial = d.get_serial_number()
-            if serial_want and serial != serial_want:
-                d.close()
-                continue
-            d.reset()
-            d.set_brightness(int(self.cfg.get("brightness", 70)))
-            d.set_key_callback(self.on_key)
-            self.deck = d
-            self._image_cache.clear()
-            log.info("attached %s (serial %s, %d keys)", d.deck_type(), serial, d.key_count())
-            self.redraw()
-            return True
-        return False
-
-    async def watch_device(self):
-        while True:
-            if self.deck and not self.deck.connected():
-                log.info("deck unplugged")
-                try:
-                    self.deck.close()
-                except Exception:
-                    pass
-                self.deck = None
-                self.pressed.clear()
-            if not self.deck:
-                try:
-                    self.attach()
-                except Exception as e:
-                    log.warning("attach failed: %s", e)
-                    self.deck = None
-            await asyncio.sleep(2)
-
-    def shutdown(self):
-        if self.deck:
-            try:
-                with self.deck:
-                    self.deck.reset()
-                    self.deck.close()
-            except Exception:
-                pass
 
 
 async def main(path):
     with open(path) as f:
         cfg = json.load(f)
     loop = asyncio.get_running_loop()
-    deck = Deck(cfg, loop)
+    agent = Agent(cfg, loop)
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
     tasks = [
-        asyncio.create_task(deck.watch_device()),
-        asyncio.create_task(deck.obs.run()),
-        asyncio.create_task(deck.discord.run()),
+        asyncio.create_task(agent.run_gate_link()),
+        asyncio.create_task(agent.obs.run()),
+        asyncio.create_task(agent.discord.run()),
+        asyncio.create_task(agent.watch_sink()),
     ]
     await stop.wait()
     for t in tasks:
         t.cancel()
-    deck.shutdown()
 
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=os.environ.get("DECKD_LOG", "INFO"),
-        format="%(levelname)s %(message)s",
-    )
+    logging.basicConfig(level=os.environ.get("DECKD_LOG", "INFO"), format="%(levelname)s %(message)s")
     if len(sys.argv) != 2:
-        sys.exit("usage: deckd.py <config.json>")
+        sys.exit("usage: session.py <config.json>")
     asyncio.run(main(sys.argv[1]))
