@@ -57,9 +57,39 @@
 #   { type = "page"; page = "name"; }                 go to another page
 #   { type = "rebuild"; }                             ask to rebuild (then Allow)
 #   { type = "claude-session"; slot = 0; }            Nth Claude Code session's status
+#   { type = "claude-new"; resume = false; }          new Claude Code session in a tmux
+#                                                     window (resume = claude --continue)
+#   { type = "claude-stop"; }                         Esc to the working session's pane
+#   { type = "alert-key"; match = { label = "regex"; }; exclude = [ { ... } ]; scope = "..."; }
+#                                                     firing Alertmanager alerts whose
+#                                                     labels all fullmatch; press = new
+#                                                     Claude session asked to diagnose
+#                                                     them (or `page = "x"` to navigate)
+#   { type = "alert-inbox"; }  { type = "alert-ack"; hours = 24; }
+#                                                     newest alert / silence everything
+#                                                     firing, after an Allow on the deck
 #   { type = "claude-summary"; page = "claude"; }     all sessions at a glance: Working
 #                                                     (sliding bar) / Done / Needs you;
 #                                                     pressing it jumps to `page`
+#   { type = "claude-screenshot"; }                   drag a region (Spectacle); the PNG
+#                                                     lands as [Image #N] in the Claude
+#                                                     session that most needs you (the one
+#                                                     claude-summary would jump to), ready
+#                                                     to type/dictate a question. Optional
+#                                                     mode = "fullscreen" | "monitor" (the
+#                                                     one under the cursor). No Claude
+#                                                     session: it's left on the clipboard.
+#   { type = "game-server"; alias = "evo2"; }         one of hacktop's game servers (alias
+#                                                     from mgmt.lan's game-control API):
+#                                                     green up (+ players online), amber
+#                                                     loading/busy, red failed, dim off.
+#                                                     Press = stop it if up, else start it
+#                                                     (which stops whatever else runs: a
+#                                                     switch), after an Allow on the deck
+#   { type = "game-live"; }                           whichever server is up + players; red
+#                                                     if one failed or the API is down, and
+#                                                     then press = new Claude session asked
+#                                                     to diagnose it (read-only)
 # OBS/Discord keys light up (activeColor) from the apps' own events, so they
 # stay right when you change things inside the apps; they grey out while the
 # app (or deckd-session) is down.
@@ -91,6 +121,69 @@ let
     color = "#45475a";
     action.type = "dictate";
   };
+  # One press back to a working Claude after a session dies: new tmux window
+  # in ${flake}, focused. Hooks/keybindings are global, so the new session has
+  # the deck (voice, status, approvals) with no extra setup. Resume = --continue.
+  newClaude = {
+    label = "New\nClaude";
+    color = "#313244";
+    action.type = "claude-new";
+  };
+  resumeClaude = {
+    label = "Resume\nlast";
+    color = "#313244";
+    action = {
+      type = "claude-new";
+      resume = true;
+    };
+  };
+  # Health page keys: colour = worst firing alert that matches (red critical,
+  # amber warning, green-on-dark OK, grey = mgmt unreachable). Pressing a lit
+  # key opens a Claude session already asked to diagnose those alerts.
+  drift = {
+    alertname = "HostConfigDrift|HostRebootPending";
+  };
+  host = name: {
+    label = name;
+    action = {
+      type = "alert-key";
+      match.instance = "${name}.*";
+      exclude = [ drift ];
+      scope = "host ${name}";
+    };
+  };
+  area = label: match: {
+    inherit label;
+    action = {
+      type = "alert-key";
+      inherit match;
+      scope = "${label}";
+    };
+  };
+  nav = {
+    color = "#313244";
+    action.type = "page-menu";
+  };
+  status = {
+    # Bottom-right on every page: is Claude working / done / waiting on you?
+    # Press = bring that session to the front (or the Claude page if none).
+    action = {
+      type = "claude-summary";
+      page = "claude";
+    };
+  };
+  goto = page: label: {
+    inherit label;
+    action = {
+      type = "page";
+      inherit page;
+    };
+  };
+  stopClaude = {
+    label = "Stop\nClaude";
+    color = "#313244";
+    action.type = "claude-stop";
+  };
   # Tap Enter in the focused window: dictate, then send.
   send = {
     label = "Send\n⏎";
@@ -105,10 +198,24 @@ let
     url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
     sha256 = "1qm7zxamlvac564c3270wqqqks5wc7532q3fqi01zbfmkiq22hir";
   };
+  # Drag a region; it's pasted into the Claude session that most needs you.
+  shot = {
+    label = "Screen\nshot";
+    color = "#45475a";
+    action.type = "claude-screenshot";
+  };
   claudeSlot = slot: {
     action = {
       type = "claude-session";
       inherit slot;
+    };
+  };
+  # One of hacktop's game servers; press = start/stop/switch after an Allow.
+  game = alias: label: {
+    inherit label;
+    action = {
+      type = "game-server";
+      inherit alias;
     };
   };
   mute = input: label: {
@@ -123,7 +230,7 @@ let
 
   settings = {
     brightness = 70;
-    startPage = "obs";
+    startPage = "claude";
     font = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans-Bold.ttf";
     monoFont = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSansMono.ttf";
     hostName = flakeHost;
@@ -144,6 +251,24 @@ let
     # discord.com/developers with OAuth2 redirect http://localhost. Kept out
     # of the repo; tokens cached in ~/.local/state/deckd/discord-token.json.
     discord.credentialsFile = "~/.config/deckd/discord.json";
+    health = {
+      alertmanager = "https://alerts.mgmt.lan";
+      interval = 30;
+      # A real "does NFS answer" check from this desktop (stat -f, 5s timeout).
+      nfsChecks = [ "/mnt/nas" ];
+    };
+    # hacktop's game-control, through mgmt's nginx (LAN-only). Status and
+    # console are GETs; start/stop are POSTs, sent only after an Allow.
+    # Players are counted from join/leave lines in the console. There is no
+    # "back up now" in the API (minecraft-backup is a nightly timer).
+    games = {
+      api = "https://mgmt.lan/api/games";
+      interval = 10;
+    };
+    claude = {
+      bin = "/etc/profiles/per-user/briggs/bin/claude";
+      cwd = flake;
+    };
     dictation = {
       whisperCli = "${whisper}/bin/whisper-cli";
       model = "${whisperModel}";
@@ -162,22 +287,55 @@ let
       activeTextColor = "#11111b";
       fontSize = 16;
     };
+    # Navigation: top-right (key 4) on every page is "Pages" -> the menu page;
+    # bottom-right (key 14) on every page is Claude's status. Everything else
+    # is free per page. Add a page here and a key for it on `menu`.
+    pageTitles = {
+      obs = "OBS";
+      claude = "Claude";
+      health = "Health";
+      misc = "Misc";
+      games = "Games";
+      menu = "Pages";
+    };
     pages = {
+      menu = [
+        (goto "obs" "OBS\nDiscord")
+        (goto "claude" "Claude")
+        {
+          # Coloured by the worst firing alert, like the Health page itself.
+          label = "Health";
+          action = {
+            type = "alert-key";
+            page = "health";
+          };
+        }
+        (goto "misc" "Misc")
+        {
+          label = "Back";
+          color = "#313244";
+          action.type = "page-back";
+        }
+        (goto "games" "Games")
+        null
+        null
+        null
+        null
+        null
+        null
+        null
+        null
+        status
+      ];
       obs = [
         # row 1: scenes
         (scene "desktop" "Desktop")
         (scene "webcam scene" "Webcam")
         (scene "capcard scene" "Capture\nCard")
         null
-        {
-          label = "Claude";
-          color = "#313244";
-          action = {
-            type = "page";
-            page = "claude";
-          };
-        }
-        # row 2: Discord (its real mute/deafen buttons, via local RPC)
+        nav
+        # row 2: Discord (its real mute/deafen buttons, via local RPC), and
+        # dictate-and-send, which also works for typing into Discord
         {
           label = "Discord\nMic";
           activeLabel = "Discord\nMUTED";
@@ -208,13 +366,7 @@ let
         }
         (mute "Mic/Aux" "Mic")
         (mute "Desktop Audio" "Desktop\nAudio")
-        {
-          # Bottom-right on every page: is Claude working / done / waiting on you?
-          action = {
-            type = "claude-summary";
-            page = "claude";
-          };
-        }
+        status
       ];
       claude = [
         # row 1: one key per live Claude Code session, oldest first
@@ -222,18 +374,11 @@ let
         (claudeSlot 1)
         (claudeSlot 2)
         (claudeSlot 3)
-        {
-          label = "OBS";
-          color = "#313244";
-          action = {
-            type = "page";
-            page = "obs";
-          };
-        }
-        # row 2: free (audio-sink keys would fit here), push-to-talk on the right
-        null
-        null
-        null
+        nav
+        # row 2: session lifecycle, screenshot, then dictate-and-send
+        newClaude
+        resumeClaude
+        shot
         send
         talk
         # row 3
@@ -241,16 +386,89 @@ let
           label = "Rebuild";
           action.type = "rebuild";
         }
+        stopClaude
         null
         null
-        null
+        status
+      ];
+      health = [
+        # row 1: per host (drift/reboot-pending live on their own key)
+        (host "mgmt")
+        (host "media")
+        (host "hacktop")
+        (area "NAS" { instance = "nas|.*nas.*"; })
+        nav
+        # row 2: per area
+        (area "Backups" { alertname = ".*Backup.*"; })
+        (area "Storage" { alertname = ".*(Disk|Store|Filling).*"; })
+        (area "Game" { alertname = "Minecraft.*"; })
+        (area "Security" { alertname = "SSHBruteForce|SudoFailure|Suricata.*"; })
+        (area "Drift" drift)
+        # row 3
         {
-          # Bottom-right on every page: is Claude working / done / waiting on you?
+          label = "Inbox";
+          action.type = "alert-inbox";
+        }
+        {
           action = {
-            type = "claude-summary";
-            page = "obs";
+            type = "alert-ack";
+            hours = 24;
           };
         }
+        (area "Other" { instance = "cloud1.*|play\\..*"; })
+        null
+        status
+      ];
+      games = [
+        # row 1: what's up now, then the packs most often switched between
+        { action.type = "game-live"; }
+        (game "evo2" "Evo 2")
+        (game "skies2" "Skies 2")
+        (game "atmons" "ATMons")
+        nav
+        # row 2: the rest
+        (game "skies" "Skies 2\nAero")
+        (game "aero" "ATM10\nAero")
+        (game "nomi" "Nomi")
+        (game "dw" "Dragon-\nwilds")
+        null
+        # row 3
+        {
+          label = "Open\nlaunch-\npad";
+          color = "#313244";
+          action = {
+            type = "exec";
+            argv = [
+              "xdg-open"
+              "https://mgmt.lan/#games"
+            ];
+          };
+        }
+        {
+          # hacktop's nightly world backup, now (behind an Allow)
+          action.type = "game-backup";
+        }
+        null
+        null
+        status
+      ];
+      # Ideas go here as they come up.
+      misc = [
+        null
+        null
+        null
+        null
+        nav
+        null
+        null
+        null
+        null
+        null
+        null
+        null
+        null
+        null
+        status
       ];
     };
   };
@@ -267,7 +485,13 @@ let
   '';
 in
 {
-  environment.systemPackages = [ deckctl ];
+  environment.systemPackages = [
+    deckctl
+    # Claude Code's ctrl+v image paste (which claude-screenshot drives) reads
+    # the clipboard with wl-paste (or xclip) from its own PATH; without this,
+    # nothing outside deckd-session's unit PATH has either.
+    pkgs.wl-clipboard
+  ];
 
   users.users.deckd = {
     isSystemUser = true;
@@ -366,7 +590,8 @@ in
     after = [ "graphical-session.target" ];
     unitConfig.ConditionUser = "briggs";
     # exec actions run with the user's normal tools; pw-dump/wpctl for audio,
-    # pw-record + wl-clipboard for dictation.
+    # pw-record + wl-clipboard for dictation; spectacle (Plasma, via
+    # /run/current-system/sw), wl-clipboard and tmux for claude-screenshot.
     path = [
       pkgs.wl-clipboard
       pkgs.pipewire

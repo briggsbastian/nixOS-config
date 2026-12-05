@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import struct
@@ -45,7 +46,10 @@ OBS_ACTIONS = {"obs-scene", "obs-record", "obs-stream", "obs-mute", "obs-request
 DISCORD_ACTIONS = {"discord-mute", "discord-deafen"}
 # Actions the session agent gets on BOTH edges (press and release).
 HOLD_ACTIONS = {"key-hold", "dictate"}
-GATE_ACTIONS = {"page", "rebuild", "claude-session", "claude-summary"}
+HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack"}
+GAME_ACTIONS = {"game-server", "game-live", "game-backup"}
+GATE_ACTIONS = ({"page", "page-menu", "page-back", "rebuild", "claude-session", "claude-summary",
+                 "claude-new", "claude-stop"} | HEALTH_ACTIONS | GAME_ACTIONS)
 
 CLAUDE_COLORS = {
     "working": ("#89b4fa", "#11111b"),
@@ -83,6 +87,11 @@ class Approval:
         self.source = source
         self.created = time.time()
         self.fut = asyncio.get_running_loop().create_future()
+        # kind == "questions": Claude Code's AskUserQuestion, answered on the deck
+        self.questions = []
+        self.qi = 0  # which question is showing
+        self.picks = set()  # multiSelect: option indexes toggled on
+        self.answers = {}
 
 
 class Gate:
@@ -91,6 +100,7 @@ class Gate:
         self.loop = loop
         self.deck = None
         self.page = cfg["startPage"]
+        self.prev_page = self.page  # where "Back" on the menu returns to
         self.pressed = set()
         self.held = {}  # key index -> hold action currently down
         self.font_path = cfg["font"]
@@ -104,6 +114,7 @@ class Gate:
         self.rebuild = "idle"
         self.rebuild_ts = None  # last ExecMainStartTimestampMonotonic seen
         self.await_new_run = False  # started a run; ignore the old result
+        self.game_asking = False  # a game start/stop approval is on the deck
         self._cache = {}
 
     # ---------------- what a key looks like ----------------
@@ -133,6 +144,13 @@ class Gate:
             state = self.claude_summary()
             bg, fg, label = SUMMARY_LOOK[state]
             return bg, fg, label, False
+        if t == "page-menu":
+            title = self.cfg.get("pageTitles", {}).get(self.page, self.page)
+            return bg, fg, f"{title}\n\u2630", False
+        if t in HEALTH_ACTIONS:
+            return self.health_look(spec, act)
+        if t in GAME_ACTIONS:
+            return self.game_look(spec, act)
         if t == "rebuild":
             label, colors = REBUILD_LOOK[self.rebuild]
             if colors:
@@ -154,10 +172,309 @@ class Gate:
                 return "#f38ba8", "#11111b", "Listening", False
             if st == "transcribing":
                 return "#f9e2af", "#11111b", "Writing", False
+        if t == "claude-screenshot" and self.app.get("screenshot") == "capturing":
+            region = act.get("mode", "region") == "region"
+            return "#f9e2af", "#11111b", "Drag a\nregion" if region else "Snap", False
         if self.is_active(act):
             bg, fg = active_colors
             label = spec.get("activeLabel", label)
         return bg, fg, label, False
+
+    # ---------------- homelab health ----------------
+
+    @staticmethod
+    def _labels_match(labels, pattern):
+        return all(re.fullmatch(rx, labels.get(k, "")) for k, rx in pattern.items())
+
+    def alerts_for(self, act):
+        alerts = (self.app.get("health") or {}).get("alerts", [])
+        out = []
+        for a in alerts:
+            lb = a["labels"]
+            if not self._labels_match(lb, act.get("match", {})):
+                continue
+            if any(self._labels_match(lb, ex) for ex in act.get("exclude", [])):
+                continue
+            out.append(a)
+        return out
+
+    def newest_alert(self):
+        alerts = (self.app.get("health") or {}).get("alerts", [])
+        return max(alerts, key=lambda a: a.get("startsAt") or "9999") if alerts else None
+
+    @staticmethod
+    def _short(name):
+        # "NasBackupStoreLow" -> "NasBackup\nStoreLow"-ish, to fit a key
+        words = re.findall(r"[A-Z][a-z0-9]*|[a-z0-9]+", name) or [name]
+        half = (len(words) + 1) // 2
+        return "".join(words[:half]) + ("\n" + "".join(words[half:]) if words[half:] else "")
+
+    def health_look(self, spec, act):
+        t = act["type"]
+        health = self.app.get("health") or {}
+        label = spec.get("label", "")
+        if not self.agent or not health.get("ok"):
+            return "#181825", "#585b70", f"{label}\n?" if label else "mgmt?", True
+        if t == "alert-ack":
+            n = len([a for a in health["alerts"] if not a["labels"].get("alertname", "").startswith("Deck")])
+            if not n:
+                return "#181825", "#45475a", "Ack\n-", False
+            return "#313244", "#cdd6f4", f"Ack {n}\n{act.get('hours', 24)}h", False
+        alerts = [self.newest_alert()] if t == "alert-inbox" else self.alerts_for(act)
+        alerts = [a for a in alerts if a]
+        if not alerts:
+            return "#1e1e2e", "#a6e3a1", (label or "Inbox") + "\nOK", False
+        sev = {a["labels"].get("severity", "warning") for a in alerts}
+        bg = "#f38ba8" if "critical" in sev else "#f9e2af"
+        if t == "alert-inbox":
+            a = alerts[0]
+            return bg, "#11111b", self._short(a["labels"].get("alertname", "?")), False
+        return bg, "#11111b", f"{label}\n{len(alerts)}", False
+
+    def alert_prompt(self, alerts, scope):
+        lines = [f"The Stream Deck health page shows {len(alerts)} firing alert(s) for {scope}:"]
+        for a in alerts:
+            lb = a["labels"]
+            extra = ", ".join(f"{k}={v}" for k, v in lb.items() if k not in ("alertname", "severity"))
+            lines.append(f"- {lb.get('alertname')} [{lb.get('severity', '?')}] {extra} since "
+                         f"{a.get('startsAt') or '?'}: {a.get('summary')} {a.get('description')}".rstrip())
+        lines.append(
+            "Diagnose read-only first: read /etc/nixos/ai-docs and MAINTENANCE.md, look at the host, "
+            "say whether each alert is a real problem or noise, the cause, and the fix you propose. "
+            "Don't deploy, restart, silence or change anything until I say so.")
+        return "\n".join(lines)
+
+    async def ask_claude_about(self, alerts, scope):
+        sess = self.session_to_focus()
+        await self.send_agent({"action": {
+            "type": "claude-new", "prompt": self.alert_prompt(alerts, scope),
+            "where": (sess or {}).get("where") or {}}})
+
+    async def run_health_action(self, act):
+        t = act["type"]
+        if t == "alert-key":
+            if act.get("page"):
+                self.goto(act["page"])
+                return
+            alerts = self.alerts_for(act)
+            if alerts:
+                await self.ask_claude_about(alerts, act.get("scope", "this key"))
+        elif t == "alert-inbox":
+            a = self.newest_alert()
+            if a:
+                await self.ask_claude_about([a], "the newest alert")
+        elif t == "alert-ack":
+            alerts = [a for a in (self.app.get("health") or {}).get("alerts", [])
+                      if not a["labels"].get("alertname", "").startswith("Deck")]
+            if not alerts:
+                return
+            hours = act.get("hours", 24)
+            detail = "\n".join(f"{a['labels'].get('alertname')} @ {a['labels'].get('instance', '?')}"
+                               for a in alerts)
+            ap = Approval("generic", f"Acknowledge {len(alerts)} alert(s) for {hours}h?", detail,
+                          "deck key", summary=f"Silence {len(alerts)} alert(s) for {hours}h")
+            if await self.ask(ap, timeout=60) == "allow":
+                await self.send_agent({"action": {"type": "silence", "hours": hours,
+                                                  "alerts": [a["labels"] for a in alerts]}})
+
+    # ---------------- hacktop game servers ----------------
+    #
+    # State comes from deckd-session's watch_games (mgmt.lan game-control API).
+    # Start / stop / switch need an Allow on the deck; the agent then sends the
+    # POST, after checking the servers that are up are still the ones the
+    # approval named.
+
+    @staticmethod
+    def _game_up(s):
+        return s.get("state") in ("active", "activating")
+
+    def _games(self):
+        g = self.app.get("games") or {}
+        return g if (self.agent and g.get("ok")) else None
+
+    def _game_label(self, alias):
+        """A server's short deck label: from its game-server key, else its alias."""
+        for page in self.cfg["pages"].values():
+            for spec in page:
+                act = (spec or {}).get("action") or {}
+                if act.get("type") == "game-server" and act.get("alias") == alias and spec.get("label"):
+                    return spec["label"].replace("\n", " ")
+        return alias
+
+    def _players(self, g, s, short=False):
+        """Player count of a running Minecraft server (console-derived)."""
+        p = g.get("players") or {}
+        if s.get("kind") != "minecraft" or p.get("alias") != s["alias"]:
+            return None
+        n = len(p.get("names", []))
+        if short:
+            return f"{n} on" if p.get("known") else "? on"
+        if not p.get("known"):
+            return "players unknown"
+        if not n:
+            return "nobody online"
+        return f"{n} player{'s' if n != 1 else ''} online"
+
+    @staticmethod
+    def _player_names(g, s):
+        p = g.get("players") or {}
+        return ", ".join(p.get("names", [])) if p.get("alias") == s["alias"] else ""
+
+    def _game_state_text(self, g, s):
+        ra = g.get("running_action") or ""
+        if ra == f"{s['alias']}-up":
+            return "#f9e2af", "#11111b", "starting"
+        if ra == f"{s['alias']}-down":
+            return "#f9e2af", "#11111b", "stopping"
+        st = s.get("state")
+        if st == "failed":
+            return "#f38ba8", "#11111b", "FAILED"
+        if st == "active" and s.get("ready"):
+            return "#a6e3a1", "#11111b", self._players(g, s, short=True) or "up"
+        if st in ("active", "activating"):
+            return "#f9e2af", "#11111b", "loading"
+        if st == "deactivating":
+            return "#f9e2af", "#11111b", "stopping"
+        return "#181825", "#6c7086", "off"
+
+    def game_look(self, spec, act):
+        g = self._games()
+        t = act["type"]
+        if t == "game-server":
+            label = spec.get("label") or act.get("alias", "?")
+            if not g:
+                return "#181825", "#585b70", f"{label}\n?", True
+            s = next((x for x in g.get("servers", []) if x["alias"] == act.get("alias")), None)
+            if not s:
+                return "#181825", "#585b70", f"{label}\n-", False
+            bg, fg, text = self._game_state_text(g, s)
+            return bg, fg, f"{label}\n{text}", False
+        if t == "game-backup":
+            b = (g or {}).get("backup")
+            if not g or not b:
+                return "#181825", "#585b70", "Back up\nnow\n?", True
+            when = (b.get("finished") or "").split(" ")
+            last = when[2][:5] if len(when) >= 3 else ""
+            if b.get("state") in ("activating", "active", "deactivating"):
+                return "#f9e2af", "#11111b", "Backing\nup...", False
+            if b.get("state") == "failed" or b.get("result") not in ("", "success"):
+                return "#f38ba8", "#11111b", "Backup\nFAILED\n" + last, False
+            return "#313244", "#cdd6f4", "Back up\nnow" + (f"\nlast {last}" if last else ""), False
+        # game-live: the one server that's up, or what's wrong
+        if not g:
+            return "#181825", "#585b70", "Games\n?", True
+        servers = g.get("servers", [])
+        failed = [s for s in servers if s.get("state") == "failed"]
+        if failed:
+            return "#f38ba8", "#11111b", f"FAILED\n{self._game_label(failed[0]['alias'])}", False
+        if g.get("busy"):
+            return "#f9e2af", "#11111b", f"Busy\n{g.get('running_action') or ''}", False
+        up = [s for s in servers if self._game_up(s) or s.get("state") == "deactivating"]
+        if not up:
+            return "#181825", "#6c7086", "Nothing\nup", False
+        # Outlined in the state colour rather than filled, so it doesn't read
+        # as a second copy of that server's own key.
+        s = up[0]
+        bg, _, text = self._game_state_text(g, s)
+        return "#1e1e2e", bg, f"Live\n{self._game_label(s['alias'])}\n{text}", False
+
+    def game_prompt(self, g):
+        lines = ["The Stream Deck Games page shows a problem with hacktop's game servers "
+                 "(mgmt.lan game-control API, hosts/lan/hacktop/game-control.nix)."]
+        if not g:
+            err = (self.app.get("games") or {}).get("error") or "deckd-session not connected"
+            lines.append(f"The API at https://mgmt.lan/api/games/status is unreachable from the desktop: {err}")
+        else:
+            for s in g.get("servers", []):
+                lines.append(f"- {s['alias']} ({s.get('label')}): state={s.get('state')} "
+                             f"ready={s.get('ready')} selected={s.get('selected')} autostart={s.get('autostart')}")
+            if g.get("busy"):
+                lines.append(f"game-control is busy running {g.get('running_action')}.")
+        lines.append(
+            "Diagnose read-only first: read /etc/nixos/ai-docs and MAINTENANCE.md, look at hacktop "
+            "(journal of the failed unit, game-control-*.service), and tell me the cause and the fix "
+            "you propose. Do NOT start, stop, restart, switch or back up any game server and do not "
+            "send console commands: people may be playing. Don't deploy or change anything until I say so.")
+        return "\n".join(lines)
+
+    async def run_game_action(self, act):
+        g = self._games()
+        if act["type"] == "game-live":
+            bad = not g or any(s.get("state") == "failed" for s in g.get("servers", []))
+            if bad and self.agent:
+                sess = self.session_to_focus()
+                await self.send_agent({"action": {
+                    "type": "claude-new", "prompt": self.game_prompt(g),
+                    "where": (sess or {}).get("where") or {}}})
+            else:
+                await self.send_agent({"action": {"type": "games-refresh"}})
+            return
+        if not g:
+            await self.send_agent({"action": {"type": "games-refresh"}})
+            return
+        if g.get("busy") or self.game_asking:
+            log.info("game key ignored: %s", "busy" if g.get("busy") else "approval already open")
+            return
+        if act["type"] == "game-backup":
+            b = g.get("backup") or {}
+            if not b or b.get("state") in ("activating", "active", "deactivating"):
+                return
+            servers = g.get("servers", [])
+            up = [x for x in servers if self._game_up(x)]
+            live = up[0]["alias"] if up else "the selected pack"
+            ap = Approval("generic", f"Back up {live} now?",
+                          "Runs hacktop's minecraft-backup.service now: the same save-off, "
+                          "snapshot to the NAS, save-on as the 4 am backup. Players stay connected.",
+                          "deck key", summary=f"Snapshot the {live} world to the NAS now")
+            self.game_asking = True
+            try:
+                decision = await self.ask(ap, timeout=60)
+            finally:
+                self.game_asking = False
+            log.info("game backup -> %s", decision)
+            if decision == "allow":
+                await self.send_agent({"action": {
+                    "type": "game-post", "action": "up", "alias": "backup",
+                    "expectUp": [x["alias"] for x in up]}})
+            return
+        servers = g.get("servers", [])
+        s = next((x for x in servers if x["alias"] == act.get("alias")), None)
+        if not s or s.get("state") == "deactivating":
+            return
+        alias, name = s["alias"], s.get("label", s["alias"])
+        up = [x for x in servers if self._game_up(x)]
+        detail = "hacktop game-control, same as typing the command on hacktop"
+        if self._game_up(s):
+            action = "down"
+            title = f"Stop {alias} ({self._players(g, s) or 'up'})?"
+            names = self._player_names(g, s)
+            summary = f"Stop {name}" + (f", kicking {names}" if names else ". It stays down across reboots.")
+            detail = f"{alias}-down: {detail}. It stays down across reboots."
+        else:
+            action = "up"
+            others = [x for x in up if x["alias"] != alias]
+            if others:
+                o = others[0]
+                on = re.sub(r" players?", "", self._players(g, o) or "up")  # fits the title row
+                title = f"Switch {o['alias']} -> {alias} ({on})?"
+                names = self._player_names(g, o)
+                summary = f"Stop {o['alias']}" + (f" ({names})" if names else "") + f", start {name}"
+            else:
+                title = f"Start {alias}?"
+                summary = f"Start {name}" + (" (it FAILED last time)" if s.get("state") == "failed" else "")
+            detail = (f"{alias}-up: {detail}. Stops whatever else is running; "
+                      "takes minutes before players can join.")
+        ap = Approval("generic", title, detail, "deck key", summary=summary)
+        self.game_asking = True
+        try:
+            decision = await self.ask(ap, timeout=60)
+        finally:
+            self.game_asking = False
+        log.info("game %s-%s -> %s", alias, action, decision)
+        if decision == "allow":
+            await self.send_agent({"action": {
+                "type": "game-post", "action": action, "alias": alias,
+                "expectUp": [x["alias"] for x in up]}})
 
     def session_to_focus(self):
         """Who most needs you: waiting first, then the latest to finish,
@@ -211,7 +528,8 @@ class Gate:
         if t == "audio-sink":
             return a.get("sink") == act["sink"]
         if t == "page":
-            return act["page"] == self.page
+            here = self.prev_page if self.page == "menu" else self.page
+            return act["page"] == here
         return False
 
     # ---------------- drawing ----------------
@@ -278,9 +596,91 @@ class Gate:
         self._cache[ck] = native
         return native
 
+    def question_images(self, a):
+        """One multiple-choice question: text on rows 1-2, options on row 3
+        (up to 4), "Terminal" bottom-right. multiSelect gets a Done key at
+        the end of row 2."""
+        rows, cols = self.deck.key_layout()
+        w, h = self.key_size()
+        q = a.questions[a.qi]
+        text_rows = rows - 1
+        canvas = Image.new("RGB", (w * cols, h * text_rows), "#11111b")
+        draw = ImageDraw.Draw(canvas)
+        head = f"{q.get('header', 'Question')}  {a.qi + 1}/{len(a.questions)}"
+        draw.text((8, 6), head[:48], font=ImageFont.truetype(self.font_path, 15), fill="#f9e2af")
+        # Wrap by measured pixel width, and keep lines off the gap between key
+        # rows: 2 lines under the header on row 1, 3 more on row 2.
+        font = ImageFont.truetype(self.font_path, 16)
+        lines, cur = [], ""
+        for word in q.get("question", "").split():
+            nxt = f"{cur} {word}".strip()
+            if draw.textlength(nxt, font=font) <= w * cols - 16:
+                cur = nxt
+            else:
+                lines.append(cur)
+                cur = word
+        lines.append(cur)
+        slots = [27, 48] + [h + 6 + 21 * i for i in range(3)]
+        if len(lines) > len(slots):
+            lines = lines[: len(slots)]
+            lines[-1] = lines[-1][:-2] + "\u2026"
+        for y, line in zip(slots, lines):
+            draw.text((8, y), line, font=font, fill="#cdd6f4")
+        images = {}
+        for r in range(text_rows):
+            for c in range(cols):
+                tile = canvas.crop((c * w, r * h, (c + 1) * w, (r + 1) * h))
+                images[r * cols + c] = PILHelper.to_native_key_format(self.deck, tile)
+        base = text_rows * cols
+        opts = q.get("options", [])[: cols - 1]
+        for i in range(cols - 1):
+            idx = base + i
+            if i < len(opts):
+                raw = opts[i].get("label", "?").replace("(Recommended)", "\u2605").strip()
+                label = "\n".join(textwrap.wrap(raw, 10, break_long_words=False)[:4])
+                on = i in a.picks
+                bg, fg = ("#a6e3a1", "#11111b") if on else ("#313244", "#cdd6f4")
+                images[idx] = self.key_image(bg, fg, label, idx in self.pressed)
+            else:
+                images[idx] = self.key_image("#11111b", "#11111b", "", False)
+        images[base + cols - 1] = self.key_image("#45475a", "#cdd6f4", "Terminal", (base + cols - 1) in self.pressed)
+        if q.get("multiSelect"):
+            images[base - 1] = self.key_image("#a6e3a1" if a.picks else "#313244", "#11111b" if a.picks else "#585b70",
+                                              "Done", (base - 1) in self.pressed)
+        return images
+
+    def question_press(self, a, idx):
+        rows, cols = self.deck.key_layout()
+        base = (rows - 1) * cols
+        q = a.questions[a.qi]
+        opts = q.get("options", [])[: cols - 1]
+        if idx == base + cols - 1:
+            log.info("questions -> terminal (physical press)")
+            self.resolve(a, "terminal")
+            return
+        chosen = None
+        if base <= idx < base + len(opts):
+            i = idx - base
+            if q.get("multiSelect"):
+                a.picks ^= {i}
+                return
+            chosen = [i]
+        elif idx == base - 1 and q.get("multiSelect") and a.picks:
+            chosen = sorted(a.picks)
+        if chosen is None:
+            return
+        a.answers[q["question"]] = ", ".join(opts[i]["label"] for i in chosen)
+        a.picks = set()
+        a.qi += 1
+        if a.qi >= len(a.questions):
+            log.info("questions answered on the deck: %s", a.answers)
+            self.resolve(a, "answered")
+
     def overlay_images(self):
         """Approval screen: text across the top two rows, buttons below."""
         a = self.approvals[0]
+        if a.kind == "questions":
+            return self.question_images(a)
         rows, cols = self.deck.key_layout()
         w, h = self.key_size()
         text_rows = rows - 1
@@ -401,6 +801,9 @@ class Gate:
         rows, cols = self.deck.key_layout()
         base = (rows - 1) * cols
         a = self.approvals[0]
+        if a.kind == "questions":
+            self.question_press(a, idx)
+            return
         decision = {
             base: "allow",
             base + cols - 1: "deny",
@@ -420,11 +823,25 @@ class Gate:
         self.pressed.clear()
         self.redraw()
 
+    def goto(self, page):
+        if page not in self.cfg["pages"]:
+            log.warning("no page %r", page)
+            return
+        if page == "menu" and self.page != "menu":
+            self.prev_page = self.page
+        self.release_held()
+        self.page = page
+        self.pressed.clear()
+        self.redraw()
+
     async def run_action(self, act):
         t = act.get("type")
         if t == "page":
-            self.page = act["page"]
-            self.redraw()
+            self.goto(act["page"])
+        elif t == "page-menu":
+            self.goto("menu")
+        elif t == "page-back":
+            self.goto(self.prev_page)
         elif t == "rebuild":
             self.loop.create_task(self.request_rebuild("deck key"))
         elif t == "claude-session":
@@ -432,13 +849,36 @@ class Gate:
             slot = act.get("slot", 0)
             if slot < len(sessions):
                 await self.focus_session(sessions[slot])
+        elif t in HEALTH_ACTIONS:
+            await self.run_health_action(act)
+        elif t in GAME_ACTIONS:
+            await self.run_game_action(act)
+        elif t == "claude-new":
+            # Open the new session next to the existing ones (same tmux
+            # session) if there are any; the agent works out the rest.
+            sess = self.session_to_focus()
+            await self.send_agent({"action": dict(act, where=(sess or {}).get("where") or {})})
+        elif t == "claude-stop":
+            working = sorted((s for s in self.claude.values() if s["state"] == "working"),
+                             key=lambda s: -s.get("changed", 0))
+            if working and working[0].get("where"):
+                log.info("stop Claude session %r", working[0]["label"])
+                await self.send_agent({"action": {"type": "tmux-keys", "keys": ["Escape"],
+                                                  "where": working[0]["where"]}})
         elif t == "claude-summary":
             sess = self.session_to_focus()
             if sess:
                 await self.focus_session(sess)
             else:
-                self.page = act.get("page", "claude")
-                self.redraw()
+                self.goto(act.get("page", "claude"))
+        elif t == "claude-screenshot":
+            # The agent captures, then pastes into whoever most needs you.
+            sess = self.session_to_focus()
+            await self.send_agent({"action": {
+                "type": "screenshot",
+                "mode": act.get("mode", "region"),
+                "where": sess.get("where") if sess else None,
+            }})
         elif t:
             await self.send_agent({"action": act})
 
@@ -632,11 +1072,14 @@ class Gate:
             gone = asyncio.ensure_future(reader.read(1))  # EOF = asker gave up
             a = Approval(req.get("kind", "generic"), req.get("title", "Approve?"),
                          req.get("detail", ""), req.get("session"), req.get("summary", ""))
+            a.questions = req.get("questions") or []
+            if a.kind == "questions" and not a.questions:
+                return {"decision": "terminal"}
             try:
                 d = await self.ask(a, req.get("timeout", self.cfg.get("approvalTimeout", 300)), gone)
             finally:
                 gone.cancel()
-            return {"decision": d}
+            return {"decision": d, "answers": a.answers}
         if op == "rebuild":
             return {"decision": await self.request_rebuild(req.get("source", "request"))}
         if op == "rebuild-status":

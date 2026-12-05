@@ -96,7 +96,29 @@ def hook():
         except OSError:
             pass
 
-    if name == "PermissionRequest":
+    if name == "PermissionRequest" and ev.get("tool_name") == "AskUserQuestion":
+        # Multiple choice: show the questions on the deck and hand the picks
+        # back as the tool's `answers`, which is what the terminal UI does.
+        status("waiting")
+        inp = ev.get("tool_input") or {}
+        qs = inp.get("questions") or []
+        notify(f"Claude ({label}) is asking {len(qs)} question(s)", "\n\n".join(
+            q.get("question", "") + "\n" + "\n".join(
+                f"  - {o.get('label')}: {o.get('description', '')}" for o in q.get("options", []))
+            for q in qs))
+        try:
+            r = call({"op": "approve", "kind": "questions", "session": session,
+                      "title": f"{label}: question", "questions": qs})
+        except OSError:
+            return
+        if r.get("decision") != "answered":
+            return  # Terminal / timeout: answer in the terminal as usual
+        status("working")
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "allow",
+                         "updatedInput": dict(inp, answers=r.get("answers") or {})}}}))
+    elif name == "PermissionRequest":
         status("waiting")
         tool = ev.get("tool_name", "?")
         inp = ev.get("tool_input") or {}

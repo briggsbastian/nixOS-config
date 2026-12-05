@@ -9,7 +9,7 @@ this process can't open it. Instead it connects to the gate's session.sock:
 It keeps the connections that need the user's session:
   - OBS, over obs-websocket v5 (password read from OBS's own config)
   - Discord, over its local RPC socket ($XDG_RUNTIME_DIR/discord-ipc-N)
-and runs exec / audio actions as the user.
+and runs exec / audio / dictation / screenshot actions as the user.
 
 Usage: session.py <config.json>
 """
@@ -403,8 +403,12 @@ class Agent:
             "voice": {"mute": False, "deaf": False},
             "sink": None,
             "dictation": "idle",  # idle | recording | transcribing
+            "screenshot": "idle",  # idle | capturing
         }
         self.rec = None  # (process, wav path, start time) while recording
+        self.health_kick = asyncio.Event()
+        self.games_kick = asyncio.Event()
+        self.players = {}  # console-derived player count of the live server
 
     def actions(self):
         for page in self.cfg["pages"].values():
@@ -493,6 +497,227 @@ class Agent:
             ui.syn()
             self._down.clear()
 
+    # ---------- homelab health (Alertmanager + a real NFS check) ----------
+
+    def am_get(self, path):
+        url = self.cfg["health"]["alertmanager"].rstrip("/") + path
+        with urllib.request.urlopen(url, timeout=10) as r:
+            return json.load(r)
+
+    def am_post(self, path, body):
+        url = self.cfg["health"]["alertmanager"].rstrip("/") + path
+        req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)
+
+    async def nfs_ok(self, path):
+        """stat -f with a timeout: a hung NFS server makes this block, which
+        a TCP probe on 2049 never notices."""
+        try:
+            p = await asyncio.create_subprocess_exec(
+                "timeout", "5", "stat", "-f", path,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            return await p.wait() == 0
+        except OSError:
+            return False
+
+    async def watch_health(self):
+        h = self.cfg.get("health")
+        if not h:
+            return
+        while True:
+            health = {"ok": False, "alerts": [], "checked": time.time()}
+            try:
+                raw = await asyncio.to_thread(
+                    self.am_get, "/api/v2/alerts?active=true&silenced=false&inhibited=false")
+                health["ok"] = True
+                health["alerts"] = [{
+                    "labels": a.get("labels", {}),
+                    "summary": a.get("annotations", {}).get("summary", ""),
+                    "description": a.get("annotations", {}).get("description", ""),
+                    "startsAt": a.get("startsAt", ""),
+                } for a in raw]
+            except (OSError, ValueError) as e:
+                log.debug("alertmanager: %s", e)
+            for path in h.get("nfsChecks", []):
+                if not await self.nfs_ok(path):
+                    health["alerts"].append({
+                        "labels": {"alertname": "DeckNfsCheck", "instance": "nas",
+                                   "severity": "critical", "path": path},
+                        "summary": f"{path} on the desktop did not answer within 5s (NFS hang?)",
+                        "description": "", "startsAt": "",
+                    })
+            old = self.state.get("health") or {}
+            self.state["health"] = health
+            if (old.get("ok"), old.get("alerts")) != (health["ok"], health["alerts"]):
+                log.info("health: %s, %d alert(s)", "ok" if health["ok"] else "unreachable",
+                         len(health["alerts"]))
+                self.push()
+            try:  # poll again early after an ack
+                await asyncio.wait_for(self.health_kick.wait(), h.get("interval", 30))
+            except asyncio.TimeoutError:
+                pass
+            self.health_kick.clear()
+
+    async def silence(self, act):
+        hours = act.get("hours", 24)
+        now = time.time()
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))  # noqa: E731
+        n = 0
+        for labels in act["alerts"]:
+            if labels.get("alertname", "").startswith("Deck"):
+                continue  # local checks aren't in Alertmanager
+            body = {
+                "matchers": [{"name": k, "value": v, "isRegex": False, "isEqual": True}
+                             for k, v in labels.items()],
+                "startsAt": iso(now), "endsAt": iso(now + hours * 3600),
+                "createdBy": "deck", "comment": act.get("comment", "acknowledged on the Stream Deck"),
+            }
+            try:
+                await asyncio.to_thread(self.am_post, "/api/v2/silences", body)
+                n += 1
+            except (OSError, ValueError) as e:
+                log.warning("silence %s failed: %s", labels.get("alertname"), e)
+        log.info("silenced %d alert(s) for %sh", n, hours)
+        self.health_kick.set()
+
+    # ---------- hacktop game servers (mgmt.lan's game-control API) ----------
+    #
+    # GET  {api}/status           which servers exist, which is up (read-only)
+    # GET  {api}/console/<alias>  the active server's console (read-only);
+    #                             only used to count players
+    # POST {api}/up|down/<alias>  <alias>-up / <alias>-down on hacktop. Sent
+    #                             only for a "game-post" action, which the gate
+    #                             sends after a physical Allow on the deck.
+    # The API has no player list and no "back up now"; players are counted
+    # from join/leave lines in the console.
+
+    JOIN_RE = re.compile(r"\[Server thread/INFO\].*?\]: (?:\[[^\]]*\] )?([A-Za-z0-9_]{1,16}) joined the game$")
+    LEFT_RE = re.compile(r"\[Server thread/INFO\].*?\]: (?:\[[^\]]*\] )?([A-Za-z0-9_]{1,16}) left the game$")
+    # Points in a run where the player count is known to be zero: the server
+    # finished starting, or it paused itself for being empty.
+    EMPTY_RE = re.compile(r"\[Server thread/INFO\].*?\]: (?:Done \([0-9.]+s\)! For help|Server empty for \d+ seconds)")
+
+    def games_http(self, method, path, timeout=15):
+        url = self.cfg["games"]["api"].rstrip("/") + path
+        req = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None)
+        if method == "POST":
+            req.add_header("X-Alcove-Action", "1")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as e:
+            try:
+                body = json.load(e)
+            except ValueError:
+                body = {}
+            return e.code, body
+
+    def track_players(self, body):
+        """Fold one console page into self.players: {"alias", "inv", "cursor",
+        "names", "known"}. A reset page is the tail of the run (up to 1000
+        lines): the count is known only if that tail reaches back to a point
+        where it was zero, or the run is shorter than the tail."""
+        p = self.players
+        lines = [l.get("m", "") for l in body.get("lines", [])]
+        if body.get("reset") or body.get("invocation") != p.get("inv"):
+            p.update(inv=body.get("invocation"), names=set(),
+                     known=len(lines) < 1000 and not body.get("truncated"))
+        for m in lines:
+            if self.EMPTY_RE.search(m):
+                p["names"], p["known"] = set(), True
+            elif j := self.JOIN_RE.search(m):
+                p["names"].add(j.group(1))
+            elif j := self.LEFT_RE.search(m):
+                p["names"].discard(j.group(1))
+        p["cursor"] = body.get("cursor") or p.get("cursor")
+
+    async def poll_players(self, alias):
+        if self.players.get("alias") != alias:
+            self.players = {"alias": alias, "names": set(), "known": False}
+        p = self.players
+        q = ""
+        if p.get("inv") and p.get("cursor"):
+            q = "?" + urllib.parse.urlencode({"inv": p["inv"], "after": p["cursor"]})
+        code, body = await asyncio.to_thread(self.games_http, "GET", f"/console/{alias}{q}")
+        if code != 200:
+            raise OSError(f"console {alias}: HTTP {code}")
+        self.track_players(body)
+
+    async def watch_games(self):
+        g = self.cfg.get("games")
+        if not g:
+            return
+        self.players = {}
+        while True:
+            games = {"ok": False, "checked": time.time()}
+            try:
+                code, st = await asyncio.to_thread(self.games_http, "GET", "/status")
+                if code != 200:
+                    raise OSError(f"status: HTTP {code}")
+                games.update(ok=True, busy=st.get("busy", False), backup=st.get("backup"),
+                             running_action=st.get("running_action"),
+                             servers=st.get("servers", []))
+                live = [s for s in games["servers"]
+                        if s.get("kind") == "minecraft" and s.get("state") == "active"]
+                if live:
+                    try:
+                        await self.poll_players(live[0]["alias"])
+                        p = self.players
+                        games["players"] = {"alias": p["alias"], "known": p["known"],
+                                            "names": sorted(p["names"])}
+                    except (OSError, ValueError) as e:
+                        log.debug("game console: %s", e)
+                else:
+                    self.players = {}
+            except (OSError, ValueError) as e:
+                games["error"] = str(e)
+                log.debug("game-control: %s", e)
+            old = self.state.get("games") or {}
+            self.state["games"] = games
+            if {k: v for k, v in old.items() if k != "checked"} != \
+                    {k: v for k, v in games.items() if k != "checked"}:
+                up = [s["alias"] for s in games.get("servers", [])
+                      if s.get("state") not in ("inactive", "unknown")]
+                log.info("games: %s, up %s, players %s", "ok" if games["ok"] else "unreachable",
+                         up or "-", games.get("players"))
+                self.push()
+            # Faster while something is changing, so the keys follow along.
+            busy = games.get("busy") or any(
+                s.get("state") in ("activating", "deactivating") or
+                (s.get("state") == "active" and not s.get("ready"))
+                for s in games.get("servers", []))
+            try:
+                await asyncio.wait_for(self.games_kick.wait(), 3 if busy else g.get("interval", 10))
+            except asyncio.TimeoutError:
+                pass
+            self.games_kick.clear()
+
+    async def game_post(self, act):
+        """Run <alias>-up / <alias>-down on hacktop. Only ever sent by the gate
+        after an Allow; re-checks that the state the human approved still holds,
+        so a stale approval can't do something different from what it said."""
+        action, alias = act["action"], act["alias"]
+        if action not in ("up", "down") or not re.fullmatch(r"[a-z0-9]+", alias) or \
+                (alias == "backup" and action != "up"):
+            raise RuntimeError(f"bad game action {act!r}")
+        code, st = await asyncio.to_thread(self.games_http, "GET", "/status")
+        if code != 200:
+            raise RuntimeError(f"game status: HTTP {code}")
+        up = sorted(s["alias"] for s in st.get("servers", [])
+                    if s.get("state") in ("active", "activating"))
+        if st.get("busy"):
+            raise RuntimeError(f"game-control busy ({st.get('running_action')}); not sending {alias}-{action}")
+        if up != sorted(act.get("expectUp", up)):
+            raise RuntimeError(f"servers up changed since the approval ({act.get('expectUp')} -> {up}); "
+                               f"not sending {alias}-{action}")
+        code, body = await asyncio.to_thread(self.games_http, "POST", f"/{action}/{alias}")
+        log.info("game %s-%s -> HTTP %s %s", alias, action, code, body)
+        self.games_kick.set()
+        if code != 202:
+            raise RuntimeError(f"{alias}-{action}: HTTP {code} {body.get('error', '')}")
+
     # ---------- bring a Claude session to the front ----------
 
     @staticmethod
@@ -530,6 +755,48 @@ class Agent:
         else:
             candidates = self.ancestors(where.get("pid", 0))
         await self.kwin_activate(candidates)
+
+    def tmux_socket(self, where):
+        return where.get("tmux_socket") or os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
+            f"tmux-{os.getuid()}", "default")
+
+    async def claude_new(self, act):
+        """A fresh (or resumed) Claude Code session in tmux, in front of you.
+        Every session gets the deck for free: the hooks and keybindings are
+        global (~/.claude), so voice, status and approvals just work."""
+        c = self.cfg.get("claude", {})
+        cwd = os.path.expanduser(act.get("cwd") or c.get("cwd", "~"))
+        cmd = [c.get("bin", "claude")] + (["--continue"] if act.get("resume") else [])
+        if act.get("prompt"):
+            cmd.append(act["prompt"])
+        where = act.get("where") or {}
+        sock = self.tmux_socket(where)
+        tmux = ["tmux", "-S", sock]
+        sess = ""
+        if where.get("tmux_pane"):
+            _, out = await self.run_out(*tmux, "display-message", "-p", "-t", where["tmux_pane"],
+                                        "#{session_name}")
+            sess = out.decode().strip()
+        if not sess:
+            rc, out = await self.run_out(*tmux, "list-sessions", "-F", "#{session_name}")
+            sess = out.decode().split()[0] if rc == 0 and out.strip() else ""
+        if not sess:
+            term = self.cfg.get("terminal", ["alacritty", "-e"])
+            subprocess.Popen(term + ["tmux", "-S", sock, "new-session", "-A", "-s", "claude",
+                                     "-c", cwd, "--"] + cmd,
+                             start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log.info("claude-new: no tmux server, opened a terminal with a new one")
+            return
+        rc, out = await self.run_out(*tmux, "new-window", "-P", "-F", "#{pane_id}",
+                                     "-t", f"{sess}:", "-c", cwd, "--", *cmd)
+        pane = out.decode().strip()
+        if rc or not pane:
+            log.warning("claude-new: tmux new-window failed (rc %s)", rc)
+            return
+        log.info("claude-new: %s in tmux %s pane %s", " ".join(cmd), sess, pane)
+        await self.focus_terminal({"tmux_socket": sock, "tmux_pane": pane})
 
     async def kwin_activate(self, pids):
         """Raise the first window whose pid is in `pids`, via a one-shot KWin
@@ -634,6 +901,91 @@ class Agent:
         await asyncio.sleep(0.5)  # let the app read it before restoring
         if rc == 0:
             await self.run_out("wl-copy", "--type", "text/plain", data=old)
+
+    # ---------- screenshot -> Claude ----------
+
+    SPECTACLE_MODES = {"region": "--region", "fullscreen": "--fullscreen", "monitor": "--current"}
+
+    async def screenshot(self, act):
+        """Spectacle grabs a region (or screen), the PNG goes on the clipboard,
+        and the target Claude session's tmux pane gets ctrl+v, which is Claude
+        Code's own image paste (it reads the clipboard with wl-paste)."""
+        if self.state["screenshot"] != "idle":
+            return  # already waiting for a drag
+        flag = self.SPECTACLE_MODES.get(act.get("mode", "region"))
+        if not flag:
+            raise RuntimeError(f"unknown screenshot mode {act.get('mode')!r}")
+        fd, png = tempfile.mkstemp(prefix="deckd-shot-", suffix=".png",
+                                   dir=os.environ.get("XDG_RUNTIME_DIR"))
+        os.close(fd)
+        os.unlink(png)  # spectacle writes it only if a shot was actually taken
+        self.state["screenshot"] = "capturing"
+        self.push()
+
+        async def clip_has_png():
+            _, types = await self.run_out("wl-paste", "--list-types")
+            return b"image/png" in types.split()
+
+        image = None
+        try:
+            had_png = await clip_has_png()
+            p = await asyncio.create_subprocess_exec(
+                "spectacle", "--background", "--nonotify", flag,
+                "--output", png,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(p.wait(), 120)  # nobody dragged: give up
+            except asyncio.TimeoutError:
+                p.kill()
+                await p.wait()
+            if os.path.exists(png) and os.path.getsize(png):
+                with open(png, "rb") as f:
+                    image = f.read()
+            elif not had_png and await clip_has_png():
+                # Accepted with the overlay's Copy (or ctrl+c) instead of
+                # Enter: spectacle skips --output and copies it instead.
+                _, image = await self.run_out("wl-paste", "--type", "image/png")
+            if not image:
+                log.info("screenshot: cancelled")
+                return
+        finally:
+            try:
+                os.unlink(png)
+            except OSError:
+                pass
+            self.state["screenshot"] = "idle"
+            self.push()
+
+        rc, old = await self.run_out("wl-paste", "--no-newline", "--type", "text/plain")
+        await self.run_out("wl-copy", "--type", "image/png", data=image)
+        where = act.get("where") or {}
+        sock, pane = where.get("tmux_socket"), where.get("tmux_pane")
+        if not (sock and pane):
+            log.info("screenshot: %d bytes on the clipboard (no Claude tmux pane to paste into)",
+                     len(image))
+            return
+        await self.focus_terminal(where)
+        tmux = ["tmux", "-S", sock]
+
+        async def images():
+            _, out = await self.run_out(*tmux, "capture-pane", "-p", "-t", pane)
+            return out.count(b"[Image #")
+
+        before = await images()
+        await self.run_out(*tmux, "send-keys", "-t", pane, "C-v")
+        # Claude Code reads the clipboard on its own time (~0.4s for a 3 MB
+        # PNG); only put the old clipboard back once its [Image #N] shows up.
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            if await images() > before:
+                log.info("screenshot: %d bytes pasted into Claude (%s)", len(image), pane)
+                if rc == 0:
+                    await self.run_out("wl-copy", "--type", "text/plain", data=old)
+                return
+        log.warning("screenshot: no [Image #] appeared in %s; left the image on the clipboard",
+                    pane)
 
     # ---------- OBS ----------
 
@@ -755,8 +1107,22 @@ class Agent:
                     raise ConnectionError("Discord not connected")
                 field = "mute" if t == "discord-mute" else "deaf"
                 await self.discord.command("SET_VOICE_SETTINGS", {field: not self.state["voice"][field]})
+            elif t == "claude-new":
+                await self.claude_new(act)
+            elif t == "silence":
+                await self.silence(act)
+            elif t == "game-post":
+                await self.game_post(act)
+            elif t == "games-refresh":
+                self.games_kick.set()
+            elif t == "tmux-keys":
+                w = act.get("where") or {}
+                await self.run_out("tmux", "-S", self.tmux_socket(w), "send-keys",
+                                   "-t", w["tmux_pane"], *act["keys"])
             elif t == "focus-terminal":
                 await self.focus_terminal(act.get("where") or {})
+            elif t == "screenshot":
+                await self.screenshot(act)
             elif t == "audio-sink":
                 await self.set_sink(act["sink"])
             elif t == "exec":
@@ -783,6 +1149,8 @@ async def main(path):
         asyncio.create_task(agent.obs.run()),
         asyncio.create_task(agent.discord.run()),
         asyncio.create_task(agent.watch_sink()),
+        asyncio.create_task(agent.watch_health()),
+        asyncio.create_task(agent.watch_games()),
     ]
     await stop.wait()
     agent.release_all_keys()
