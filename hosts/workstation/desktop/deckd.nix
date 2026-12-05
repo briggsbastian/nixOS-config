@@ -48,6 +48,12 @@
 #   { type = "audio-sink"; sink = "<node.name>"; }    default output (wpctl);
 #                                                     lights while it's the default
 #   { type = "exec"; argv = [ "prog" "arg" ]; }       run a program as briggs
+#   { type = "dictate"; }                             hold: record; release: local
+#                                                     Whisper (GPU) -> paste into
+#                                                     the focused window
+#   { type = "key-hold"; keys = [ "KEY_LEFTALT" "KEY_K" ]; }
+#                                                     hold these keys (uinput) for
+#                                                     as long as the deck key is held
 #   { type = "page"; page = "name"; }                 go to another page
 #   { type = "rebuild"; }                             ask to rebuild (then Allow)
 #   { type = "claude-session"; slot = 0; }            Nth Claude Code session's status
@@ -76,6 +82,28 @@ let
       type = "obs-scene";
       scene = name;
     };
+  };
+  # Hold to dictate: record while held, transcribe locally with Whisper on the
+  # GPU, paste into whatever window has focus. (Claude Code's own /voice still
+  # works on Space; it's just slower, because it goes through the cloud.)
+  talk = {
+    label = "Hold to\ndictate";
+    color = "#45475a";
+    action.type = "dictate";
+  };
+  # Tap Enter in the focused window: dictate, then send.
+  send = {
+    label = "Send\n⏎";
+    color = "#45475a";
+    action = {
+      type = "key-hold";
+      keys = [ "KEY_ENTER" ];
+    };
+  };
+  whisper = pkgs.whisper-cpp.override { vulkanSupport = true; };
+  whisperModel = pkgs.fetchurl {
+    url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
+    sha256 = "1qm7zxamlvac564c3270wqqqks5wc7532q3fqi01zbfmkiq22hir";
   };
   claudeSlot = slot: {
     action = {
@@ -116,6 +144,17 @@ let
     # discord.com/developers with OAuth2 redirect http://localhost. Kept out
     # of the repo; tokens cached in ~/.local/state/deckd/discord-token.json.
     discord.credentialsFile = "~/.config/deckd/discord.json";
+    dictation = {
+      whisperCli = "${whisper}/bin/whisper-cli";
+      model = "${whisperModel}";
+      language = "en";
+      # kitty / browsers / Discord all paste plain text on ctrl+shift+v.
+      pasteKeys = [
+        "KEY_LEFTCTRL"
+        "KEY_LEFTSHIFT"
+        "KEY_V"
+      ];
+    };
     style = {
       color = "#1e1e2e";
       textColor = "#cdd6f4";
@@ -152,8 +191,8 @@ let
           action.type = "discord-deafen";
         }
         null
-        null
-        null
+        send
+        talk
         # row 3: outputs + audio
         {
           label = "Record";
@@ -191,12 +230,12 @@ let
             page = "obs";
           };
         }
-        # row 2: free (audio-sink keys would fit here)
+        # row 2: free (audio-sink keys would fit here), push-to-talk on the right
         null
         null
         null
-        null
-        null
+        send
+        talk
         # row 3
         {
           label = "Rebuild";
@@ -220,6 +259,7 @@ let
     ps.streamdeck
     ps.websockets
     ps.pillow
+    ps.evdev # key-hold: injects keys through /dev/uinput
   ]);
   configFile = pkgs.writeText "deckd.json" (builtins.toJSON settings);
   deckctl = pkgs.writeShellScriptBin "deckctl" ''
@@ -325,8 +365,11 @@ in
     partOf = [ "graphical-session.target" ];
     after = [ "graphical-session.target" ];
     unitConfig.ConditionUser = "briggs";
-    # exec actions run with the user's normal tools; pw-dump/wpctl for audio.
+    # exec actions run with the user's normal tools; pw-dump/wpctl for audio,
+    # pw-record + wl-clipboard for dictation.
     path = [
+      pkgs.wl-clipboard
+      pkgs.pipewire
       "/etc/profiles/per-user/briggs"
       "/run/current-system/sw"
     ];

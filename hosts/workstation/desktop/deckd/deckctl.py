@@ -82,9 +82,17 @@ def hook():
     session = ev.get("session_id", "default")
     label = os.path.basename(ev.get("cwd") or "") or "claude"
 
+    # Where this session lives, so a deck press can bring it to the front:
+    # the Claude process (our parent) and, if any, its tmux pane.
+    where = {"pid": os.getppid()}
+    if os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
+        where["tmux_socket"] = os.environ["TMUX"].split(",")[0]
+        where["tmux_pane"] = os.environ["TMUX_PANE"]
+
     def status(state):
         try:
-            call({"op": "status", "session": session, "state": state, "label": label}, 3)
+            call({"op": "status", "session": session, "state": state, "label": label,
+                  "where": where}, 3)
         except OSError:
             pass
 

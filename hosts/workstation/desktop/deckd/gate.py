@@ -43,6 +43,8 @@ log = logging.getLogger("deckd-gate")
 
 OBS_ACTIONS = {"obs-scene", "obs-record", "obs-stream", "obs-mute", "obs-request"}
 DISCORD_ACTIONS = {"discord-mute", "discord-deafen"}
+# Actions the session agent gets on BOTH edges (press and release).
+HOLD_ACTIONS = {"key-hold", "dictate"}
 GATE_ACTIONS = {"page", "rebuild", "claude-session", "claude-summary"}
 
 CLAUDE_COLORS = {
@@ -90,6 +92,7 @@ class Gate:
         self.deck = None
         self.page = cfg["startPage"]
         self.pressed = set()
+        self.held = {}  # key index -> hold action currently down
         self.font_path = cfg["font"]
         self.mono_path = cfg["monoFont"]
         self.allow_uids = set(cfg.get("allowUids", [0]))
@@ -119,11 +122,11 @@ class Gate:
         )
 
         if t == "claude-session":
-            sessions = sorted(self.claude.items(), key=lambda kv: kv[1]["t"])
+            sessions = sorted(self.claude.values(), key=lambda kv: kv["t"])
             slot = act.get("slot", 0)
             if slot >= len(sessions):
                 return "#181825", "#45475a", "Claude\n-", False
-            s = sessions[slot][1]
+            s = sessions[slot]
             bg, fg = CLAUDE_COLORS.get(s["state"], CLAUDE_COLORS["idle"])
             return bg, fg, f"{s['label'][:9]}\n{s['state']}", False
         if t == "claude-summary":
@@ -145,10 +148,29 @@ class Gate:
                 offline = offline or not self.app.get("discord")
         if offline:
             return "#181825", "#585b70", label, True
+        if t == "dictate":
+            st = self.app.get("dictation", "idle")
+            if st == "recording":
+                return "#f38ba8", "#11111b", "Listening", False
+            if st == "transcribing":
+                return "#f9e2af", "#11111b", "Writing", False
         if self.is_active(act):
             bg, fg = active_colors
             label = spec.get("activeLabel", label)
         return bg, fg, label, False
+
+    def session_to_focus(self):
+        """Who most needs you: waiting first, then the latest to finish,
+        then the latest to start working."""
+        rank = {"waiting": 0, "idle": 1, "working": 2}
+        best = sorted(self.claude.values(),
+                      key=lambda s: (rank.get(s["state"], 3), -s.get("changed", 0)))
+        return best[0] if best else None
+
+    async def focus_session(self, sess):
+        if sess and sess.get("where"):
+            log.info("focus Claude session %r (%s)", sess["label"], sess["state"])
+            await self.send_agent({"action": {"type": "focus-terminal", "where": sess["where"]}})
 
     def claude_summary(self):
         states = {s["state"] for s in self.claude.values()}
@@ -357,8 +379,23 @@ class Gate:
         keys = self.cfg["pages"][self.page]
         spec = keys[idx] if idx < len(keys) else None
         self.redraw()
-        if down and spec:
-            self.loop.create_task(self.run_action(spec.get("action") or {}))
+        if not spec:
+            return
+        act = spec.get("action") or {}
+        if act.get("type") in HOLD_ACTIONS:
+            if down:
+                self.held[idx] = act
+            elif idx in self.held:
+                act = self.held.pop(idx)
+            self.loop.create_task(self.send_agent({"action": act, "down": down}))
+        elif down:
+            self.loop.create_task(self.run_action(act))
+
+    def release_held(self):
+        """Never leave an injected key stuck down (unplug, page change ...)."""
+        for act in self.held.values():
+            self.loop.create_task(self.send_agent({"action": act, "down": False}))
+        self.held.clear()
 
     def overlay_press(self, idx):
         rows, cols = self.deck.key_layout()
@@ -375,6 +412,7 @@ class Gate:
             self.resolve(a, decision)
 
     def resolve(self, a, decision):
+        self.release_held()
         if a in self.approvals:
             self.approvals.remove(a)
         if not a.fut.done():
@@ -390,10 +428,17 @@ class Gate:
         elif t == "rebuild":
             self.loop.create_task(self.request_rebuild("deck key"))
         elif t == "claude-session":
-            pass  # status only, for now
+            sessions = sorted(self.claude.values(), key=lambda kv: kv["t"])
+            slot = act.get("slot", 0)
+            if slot < len(sessions):
+                await self.focus_session(sessions[slot])
         elif t == "claude-summary":
-            self.page = act.get("page", "claude")
-            self.redraw()
+            sess = self.session_to_focus()
+            if sess:
+                await self.focus_session(sess)
+            else:
+                self.page = act.get("page", "claude")
+                self.redraw()
         elif t:
             await self.send_agent({"action": act})
 
@@ -488,6 +533,7 @@ class Gate:
     # ---------------- approvals ----------------
 
     async def ask(self, a, timeout, client_gone=None):
+        self.release_held()
         self.approvals.append(a)
         self.pressed.clear()
         self.redraw()
@@ -569,10 +615,13 @@ class Gate:
                 self.claude.pop(sid, None)
             else:
                 prev = self.claude.get(sid, {})
+                state = req.get("state", "idle")
                 self.claude[sid] = {
-                    "state": req.get("state", "idle"),
+                    "state": state,
                     "label": req.get("label") or prev.get("label") or "claude",
                     "t": prev.get("t", time.time()),
+                    "changed": time.time() if state != prev.get("state") else prev.get("changed", time.time()),
+                    "where": req.get("where") or prev.get("where"),
                 }
             self.redraw()
             return {"ok": True}
@@ -624,6 +673,7 @@ class Gate:
         while True:
             if self.deck and not self.deck.connected():
                 log.info("deck unplugged")
+                self.release_held()
                 try:
                     self.deck.close()
                 except Exception:

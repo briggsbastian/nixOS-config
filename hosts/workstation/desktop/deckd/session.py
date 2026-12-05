@@ -16,6 +16,8 @@ Usage: session.py <config.json>
 
 import asyncio
 import base64
+import re
+import tempfile
 import hashlib
 import json
 import logging
@@ -31,6 +33,11 @@ import urllib.request
 import uuid
 
 import websockets
+
+try:
+    from evdev import UInput, ecodes
+except ImportError:  # key-hold actions just won't work
+    UInput = ecodes = None
 
 log = logging.getLogger("deckd-session")
 
@@ -395,7 +402,9 @@ class Agent:
             "scene": None, "record": False, "stream": False, "muted": {},
             "voice": {"mute": False, "deaf": False},
             "sink": None,
+            "dictation": "idle",  # idle | recording | transcribing
         }
+        self.rec = None  # (process, wav path, start time) while recording
 
     def actions(self):
         for page in self.cfg["pages"].values():
@@ -425,13 +434,206 @@ class Agent:
                     except ValueError:
                         continue
                     if "action" in msg:
-                        self.loop.create_task(self.run_action(msg["action"]))
+                        act = msg["action"]
+                        if act.get("type") == "key-hold":
+                            self.key_hold(act, msg.get("down", False))
+                        elif act.get("type") == "dictate":
+                            self.dictate(msg.get("down", False))
+                        else:
+                            self.loop.create_task(self.run_action(act))
             except (OSError, ConnectionError) as e:
                 log.debug("gate link: %s", e)
             if self.writer:
                 log.info("gate link lost")
                 self.writer = None
+            self.release_all_keys()
+            if self.rec:
+                self.dictate(False)
             await asyncio.sleep(3)
+
+    # ---------- injected keys (uinput) ----------
+
+    def uinput(self):
+        """One virtual keyboard, created on first use, that can send every
+        key any key-hold action in the config names."""
+        if getattr(self, "_ui", None) is None:
+            if UInput is None:
+                raise RuntimeError("python evdev not available")
+            names = {k for a in self.actions() if a.get("type") == "key-hold" for k in a["keys"]}
+            names |= set(self.cfg.get("dictation", {}).get("pasteKeys", []))
+            self._ui = UInput({ecodes.EV_KEY: [ecodes.ecodes[n] for n in names]}, name="deckd keys")
+            self._down = []
+        return self._ui
+
+    def key_hold(self, act, down):
+        try:
+            ui = self.uinput()
+            codes = [ecodes.ecodes[n] for n in act["keys"]]
+            if down:
+                for c in codes:  # modifiers first, as listed
+                    ui.write(ecodes.EV_KEY, c, 1)
+                    self._down.append(c)
+                ui.syn()
+                log.info("key-hold down %s", act["keys"])
+            else:
+                for c in reversed(codes):
+                    if c in self._down:
+                        ui.write(ecodes.EV_KEY, c, 0)
+                        self._down.remove(c)
+                ui.syn()
+                log.info("key-hold up %s", act["keys"])
+        except (OSError, KeyError, RuntimeError) as e:
+            log.warning("key-hold failed: %s", e)
+
+    def release_all_keys(self):
+        ui = getattr(self, "_ui", None)
+        if ui and self._down:
+            for c in reversed(self._down):
+                ui.write(ecodes.EV_KEY, c, 0)
+            ui.syn()
+            self._down.clear()
+
+    # ---------- bring a Claude session to the front ----------
+
+    @staticmethod
+    def ancestors(pid):
+        out = []
+        while pid and pid > 1 and len(out) < 30:
+            out.append(pid)
+            try:
+                with open(f"/proc/{pid}/status") as f:
+                    pid = int(next(l for l in f if l.startswith("PPid:")).split()[1])
+            except (OSError, StopIteration, ValueError):
+                break
+        return out
+
+    async def focus_terminal(self, where):
+        candidates = []
+        sock, pane = where.get("tmux_socket"), where.get("tmux_pane")
+        if sock and pane:
+            tmux = ["tmux", "-S", sock]
+            await self.run_out(*tmux, "select-window", "-t", pane)
+            await self.run_out(*tmux, "select-pane", "-t", pane)
+            _, sess = await self.run_out(*tmux, "display-message", "-p", "-t", pane, "#{session_name}")
+            sess = sess.decode().strip()
+            _, clients = await self.run_out(*tmux, "list-clients", "-t", sess, "-F", "#{client_pid}")
+            for c in clients.decode().split():
+                candidates += self.ancestors(int(c))
+            if not clients.strip():
+                # Nobody is looking at it: open a terminal on it.
+                term = self.cfg.get("terminal", ["alacritty", "-e"])
+                subprocess.Popen(term + ["tmux", "-S", sock, "attach", "-t", sess],
+                                 start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log.info("focus: no client on tmux %s, opened a terminal", sess)
+                return
+        else:
+            candidates = self.ancestors(where.get("pid", 0))
+        await self.kwin_activate(candidates)
+
+    async def kwin_activate(self, pids):
+        """Raise the first window whose pid is in `pids`, via a one-shot KWin
+        script (Wayland gives no other way to focus another app's window)."""
+        if not pids:
+            return
+        js = (
+            "const pids = %s;\n"
+            "const wins = workspace.windowList();\n"
+            "for (const p of pids) {\n"
+            "  const w = wins.find(w => w.pid === p && w.normalWindow);\n"
+            "  if (w) { w.minimized = false; workspace.currentDesktop = w.desktops[0] || workspace.currentDesktop;\n"
+            "           workspace.activeWindow = w; break; }\n"
+            "}\n"
+        ) % json.dumps(pids)
+        path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "deckd-focus.js")
+        with open(path, "w") as f:
+            f.write(js)
+        q = ["qdbus", "org.kde.KWin", "/Scripting"]
+        await self.run_out(*q, "org.kde.kwin.Scripting.unloadScript", "deckd-focus")
+        rc, out = await self.run_out(*q, "org.kde.kwin.Scripting.loadScript", path, "deckd-focus")
+        sid = out.decode().strip()
+        if rc or not sid.lstrip("-").isdigit() or int(sid) < 0:
+            log.warning("focus: KWin refused the script (%s)", sid)
+            return
+        await self.run_out("qdbus", "org.kde.KWin", f"/Scripting/Script{sid}", "org.kde.kwin.Script.run")
+        log.info("focus: asked KWin to raise one of %s", pids[:6])
+
+    # ---------- dictation (local Whisper) ----------
+
+    def set_dictation(self, st):
+        self.state["dictation"] = st
+        self.push()
+
+    def dictate(self, down):
+        if down:
+            if self.rec:
+                return
+            fd, wav = tempfile.mkstemp(prefix="deckd-dictate-", suffix=".wav")
+            os.close(fd)
+            proc = subprocess.Popen(
+                ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", wav],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.rec = (proc, wav, time.monotonic())
+            self.set_dictation("recording")
+            log.info("dictation: recording")
+        elif self.rec:
+            proc, wav, t0 = self.rec
+            self.rec = None
+            proc.send_signal(signal.SIGINT)  # pw-record finalizes the WAV header
+            self.loop.create_task(self.finish_dictation(proc, wav, time.monotonic() - t0))
+
+    async def finish_dictation(self, proc, wav, held):
+        d = self.cfg["dictation"]
+        try:
+            await asyncio.to_thread(proc.wait, 3)
+            if held < 0.4:
+                log.info("dictation: %.2fs is too short, ignored", held)
+                return
+            self.set_dictation("transcribing")
+            t0 = time.monotonic()
+            p = await asyncio.create_subprocess_exec(
+                d["whisperCli"], "-m", d["model"], "-f", wav, "-l", d.get("language", "en"),
+                "-nt", "-np",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await p.communicate()
+            text = " ".join(out.decode(errors="replace").split())
+            text = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text).strip()  # [BLANK_AUDIO], (music)
+            log.info("dictation: %.1fs audio -> %d chars in %.2fs",
+                     held, len(text), time.monotonic() - t0)
+            if text:
+                await self.paste(text + " ")
+        except (OSError, subprocess.TimeoutExpired, KeyError) as e:
+            log.warning("dictation failed: %s", e)
+        finally:
+            try:
+                os.unlink(wav)
+            except OSError:
+                pass
+            self.set_dictation("idle")
+
+    async def run_out(self, *argv, data=None):
+        p = await asyncio.create_subprocess_exec(
+            *argv, stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await p.communicate(data)
+        return p.returncode, out
+
+    async def paste(self, text):
+        """Clipboard + paste keystroke, then put the old clipboard back.
+        Instant for any length and any character, unlike typing via uinput."""
+        rc, old = await self.run_out("wl-paste", "--no-newline", "--type", "text/plain")
+        await self.run_out("wl-copy", "--type", "text/plain", data=text.encode())
+        await asyncio.sleep(0.05)
+        keys = self.cfg["dictation"].get("pasteKeys", ["KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_V"])
+        self.key_hold({"keys": keys}, True)
+        await asyncio.sleep(0.03)
+        self.key_hold({"keys": keys}, False)
+        await asyncio.sleep(0.5)  # let the app read it before restoring
+        if rc == 0:
+            await self.run_out("wl-copy", "--type", "text/plain", data=old)
 
     # ---------- OBS ----------
 
@@ -553,6 +755,8 @@ class Agent:
                     raise ConnectionError("Discord not connected")
                 field = "mute" if t == "discord-mute" else "deaf"
                 await self.discord.command("SET_VOICE_SETTINGS", {field: not self.state["voice"][field]})
+            elif t == "focus-terminal":
+                await self.focus_terminal(act.get("where") or {})
             elif t == "audio-sink":
                 await self.set_sink(act["sink"])
             elif t == "exec":
@@ -581,6 +785,7 @@ async def main(path):
         asyncio.create_task(agent.watch_sink()),
     ]
     await stop.wait()
+    agent.release_all_keys()
     for t in tasks:
         t.cancel()
 
