@@ -10,6 +10,7 @@
     ./hardware-configuration.nix
     ./packages.nix
     ./udev.nix
+    ./deckd.nix # Stream Deck daemon (replaces StreamController)
     ../../../modules/internal-ca.nix # trust mgmt's step-ca root so *.mgmt.lan TLS verifies
   ];
   # Bootloader: GRUB (EFI). systemd-boot can't show Windows when it lives on the
