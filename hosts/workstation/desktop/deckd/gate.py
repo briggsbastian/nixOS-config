@@ -510,9 +510,10 @@ class Gate:
         return m if (self.agent and m.get("ok")) else None
 
     def mc_alarm_visible(self):
-        """An intruder alarm key is on the current page: keep it flashing."""
+        """A red alert or a new player: keep the MC keys on this page flashing."""
         m = self._mc()
-        if not m or m.get("threat") != "red":
+        if not m or not (m.get("threat") == "red"
+                         or any(o.get("tier") == "new" for o in m.get("online") or [])):
             return False
         return any(((k or {}).get("action") or {}).get("type") in ("mc-threat", "mc-player")
                    for k in self.cfg["pages"].get(self.page, []))
@@ -593,10 +594,13 @@ class Gate:
             level, reasons = m.get("threat"), m.get("reasons") or []
             c = m.get("counts_24h") or {}
             if level == "red":
-                intruder = any(not o.get("known") for o in online)
                 bg, fg = ("#f38ba8", "#11111b") if flash else ("#11111b", "#f38ba8")
-                return bg, fg, "INTRUDER" if intruder else "MC\nALERT", False, None
+                return bg, fg, "MC\nALERT", False, None
             if level == "amber":
+                new = [o["name"] for o in online if o.get("tier") == "new"]
+                if new:
+                    bg, fg = ("#f9e2af", "#11111b") if flash else ("#11111b", "#f9e2af")
+                    return bg, fg, f"NEW\n{new[0][:10]}", False, None
                 return "#f9e2af", "#11111b", f"MC watch\n{len(reasons)} alert{'s' if len(reasons) != 1 else ''}", False, None
             sub = f"{len(online)} on" if online else "quiet"
             knocks = c.get("probe", 0)
@@ -605,11 +609,13 @@ class Gate:
             o = self._mc_slot(act, "online")
             if not o:
                 return "#11111b", "#313244", "", False, None
-            name = o["name"][:10]
-            if not o.get("known"):
-                bg, fg = ("#f38ba8", "#11111b") if flash else ("#11111b", "#f38ba8")
-                return bg, fg, f"{name}\n???", False, None
-            return "#1e1e2e", "#a6e3a1", f"{name}\n{self._ago(o.get('for_s', 0))}", False, None
+            name, ago = o["name"][:10], self._ago(o.get("for_s", 0))
+            if o.get("tier") == "new":
+                bg, fg = ("#f9e2af", "#11111b") if flash else ("#11111b", "#f9e2af")
+                return bg, fg, f"{name}\nNEW\n{ago}", False, None
+            if not o.get("known"):  # a regular: has played here before
+                return "#1e1e2e", "#89b4fa", f"{name}\n{ago}", False, None
+            return "#1e1e2e", "#a6e3a1", f"{name}\n{ago}", False, None
         # mc-event
         e = self._mc_slot(act, "recent")
         if not e:
@@ -618,7 +624,9 @@ class Gate:
         bg, fg, first = self.MC_EVENT_LOOK.get(kind, ("#313244", "#cdd6f4", kind))
         mc, src = e.get("minecraft") or {}, e.get("source") or {}
         who = mc.get("player") or (src.get("geo") or {}).get("country_iso_code") or src.get("ip", "?")
-        if kind in ("join", "auth_fail") and not mc.get("known"):
+        if kind == "join" and mc.get("tier") == "new":
+            bg, fg = "#f9e2af", "#11111b"
+        elif kind == "auth_fail" and not mc.get("known"):
             bg, fg = "#f38ba8", "#11111b"
         try:
             when = time.time() - calendar.timegm(time.strptime(e["@timestamp"][:19], "%Y-%m-%dT%H:%M:%S"))
@@ -673,9 +681,10 @@ class Gate:
                 cmds = [f"kick {name} Kicked from the Stream Deck"]
             else:
                 title = f"Kick + ban {name}?"
-                detail = (f"{name} is NOT a known player (joined from {o.get('where', '?')}). "
+                seen = "first time here" if o.get("tier") == "new" else "has played here before"
+                detail = (f"{name} isn't on your friends list ({seen}, joined from {o.get('where', '?')}). "
                           f"Kick them from {alias} and ban the account so they can't come back.")
-                cmds = [f"ban {name} Not a known player", f"kick {name} Not a known player"]
+                cmds = [f"ban {name} Banned by the server owner", f"kick {name} Banned by the server owner"]
         else:  # mc-lockdown
             outsiders = [o["name"] for o in m.get("online", []) if not o.get("known")
                          and re.fullmatch(r"\w{1,16}", o["name"])]

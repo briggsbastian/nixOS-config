@@ -428,7 +428,7 @@ let
         (goto "runbooks" "Runbooks")
         (goto "deploy" "Deploy")
         {
-          # Minecraft security: green / amber / flashing red INTRUDER
+          # Minecraft security: green / amber / flashing amber NEW player / flashing red ALERT
           action = {
             type = "mc-threat";
             goto = "minecraft";

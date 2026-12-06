@@ -614,7 +614,7 @@ class Agent:
         icon = self.mc_face(mc.get("uuid")) or "minecraft"
         argv = ["notify-send", "--app-name=Minecraft watch", f"--icon={icon}",
                 f"--urgency={'critical' if critical else 'normal'}",
-                f"{'INTRUDER: ' if critical else ''}{mc.get('player') or 'Minecraft'} {title}",
+                f"{'ALERT: ' if critical else ''}{mc.get('player') or 'Minecraft'} {title}",
                 e.get("message", "")[:500]]
         subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -626,18 +626,22 @@ class Agent:
         if kind == "probe":
             return  # the dashboard and the 'knocks' count cover these
         await asyncio.to_thread(self.mc_desktop_notify, e)
-        if sev == "critical" or kind in ("auth_fail", "scan"):
+        new_player = kind == "join" and (e.get("minecraft") or {}).get("tier") == "new"
+        if sev == "critical" or kind in ("auth_fail", "scan") or new_player:
             src = e.get("source") or {}
             g = src.get("geo") or {}
             where = ", ".join(x for x in (g.get("city_name"), g.get("country_name")) if x) or src.get("ip") or "?"
-            big = {"join": "INTRUDER", "op": "OP GRANTED", "auth_fail": "LOGIN REFUSED",
+            big = {"join": "NEW PLAYER", "op": "OP GRANTED", "auth_fail": "LOGIN REFUSED",
                    "scan": "PORT SCAN"}.get(kind, kind.upper())
             mc = self.cfg.get("minecraft", {})
             # point first (switches to the MC watch page), then the message on top
             for argv in (["deckctl", "point", mc.get("page", "minecraft"), "type=mc-threat"],
                          ["deckctl", "say", "Minecraft", big,
-                          f"{e.get('message', '')}. From {where}. Press OK, then the red player key to "
-                          "kick + ban, or LOCK DOWN to turn the whitelist on."]):
+                          f"{e.get('message', '')}. From {where}. "
+                          + ("First time they've played here. Press OK; their key is the flashing one if "
+                             "you want to kick + ban." if new_player else
+                             "Press OK, then a player key to kick + ban, or LOCK DOWN to turn the "
+                             "whitelist on.")]):
                 subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if sev == "critical" and mc.get("alarmSound"):

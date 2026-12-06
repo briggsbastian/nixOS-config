@@ -16,7 +16,7 @@ Events (index homelab-minecraft, GeoIP + ASN from Elastic's own geoip):
 Outputs:
   - ntfy topic `minecraft`: every join/leave, auth failures, scans (player
     face as the icon, a click opens the Kibana dashboard);
-  - Alertmanager: unknown player online, op granted, auth failures piling up,
+  - Alertmanager: first-time player online, op granted, auth failures piling up,
     a known player from a new country, scans -> deck Health + homelab-alerts;
   - :9202/status for the Stream Deck's Minecraft page.
 On start it replays recent logs QUIETLY to rebuild who's online.
@@ -69,7 +69,7 @@ WATCHED_COMMANDS = ("/op", "/deop", "/gamemode", "/give", "/ban", "/pardon", "/w
                     "/kill", "/tp", "/fill", "/setblock", "/execute", "/stop", "/difficulty")
 
 lock = threading.Lock()
-state = {"ips": {}, "countries": {}}  # persisted: ip -> {players, first, last}; player -> [iso]
+state = {"ips": {}, "countries": {}, "players": {}}  # persisted: ip -> {players, first, last}; player -> [iso]; player -> {name, first, last}
 online = {}            # name(lower) -> {name, uuid, since, ip, via, geo, known}
 recent = deque(maxlen=40)
 uuids = {}             # name(lower) -> uuid (from "UUID of player")
@@ -116,7 +116,7 @@ MAPPING = {"properties": {
     "message": {"type": "text"},
     "event": {"properties": {"kind": {"type": "keyword"}, "severity": {"type": "keyword"}}},
     "minecraft": {"properties": {
-        "player": {"type": "keyword"}, "uuid": {"type": "keyword"}, "known": {"type": "boolean"},
+        "player": {"type": "keyword"}, "uuid": {"type": "keyword"}, "known": {"type": "boolean"}, "tier": {"type": "keyword"},
         "server": {"type": "keyword"}, "game": {"type": "keyword"}, "reason": {"type": "keyword"},
         "session_s": {"type": "long"}, "command": {"type": "keyword"}}},
     "source": {"properties": {
@@ -268,16 +268,24 @@ def finish_login(t, server, name, source, src_ids):
     key = name.lower()
     known = key in KNOWN
     uuid = uuids.get(key) or KNOWN.get(key)
+    # The server is semi-public: strangers are expected. A player's first
+    # ever login is news ("new"); after that they're a "regular". Only the
+    # friends list in minecraft.nix is "known".
+    p = state.setdefault("players", {}).setdefault(key, {"name": name, "first": t})
+    p["first"] = min(p["first"], t)
+    p["last"] = t
+    tier = "known" if known else ("new" if p["first"] >= t - 1 else "regular")
     g = geo(source.get("ip")) if source.get("via") == "internet" else {}
     source = {**source, **g}
-    ev = {"_t": t, "event": {"kind": "join", "severity": "info" if known else "critical"},
-          "minecraft": {"player": name, "uuid": uuid, "known": known, "server": server, "game": "minecraft"},
+    ev = {"_t": t, "event": {"kind": "join", "severity": "warning" if tier == "new" else "info"},
+          "minecraft": {"player": name, "uuid": uuid, "known": known, "tier": tier, "server": server,
+                        "game": "minecraft"},
           "source": source}
     place = where(ev)
     ev["message"] = f"{name} joined {server} from {place}"
     record(ev, src_ids)
     with lock:
-        online[key] = {"name": name, "uuid": uuid, "since": t, "known": known, "server": server,
+        online[key] = {"name": name, "uuid": uuid, "since": t, "known": known, "tier": tier, "server": server,
                        "via": source.get("via"), "where": place,
                        "country": (source.get("geo") or {}).get("country_iso_code")}
     ip = source.get("ip")
@@ -293,15 +301,15 @@ def finish_login(t, server, name, source, src_ids):
         seen.append(iso2)
     save_state()
     f = flag(iso2)
-    if not known:
-        ntfy(f"\U0001F6A8 UNKNOWN PLAYER {name} joined {server}",
-             f"{name} is not on the known-players list.\nFrom: {place} {f}\nIP: {ip or '?'}\n"
-             "Kick / lock down from the Stream Deck's MC watch page.",
-             5, ["rotating_light", "skull"], head(name, uuid))
-        alert(f"unknown:{key}", "MinecraftUnknownPlayer", "critical",
-              f"Unknown player {name} joined {server}",
-              f"{name} ({uuid or 'no uuid'}) joined from {place}, IP {ip or '?'}. Not on the known list "
-              "(hosts/lan/elastic/minecraft.nix). The server has no whitelist.", minutes=24 * 60, player=name)
+    if tier == "new":
+        ntfy(f"\U0001F195 NEW PLAYER {name} joined {server} {f}",
+             f"First time anyone called {name} has played here.\nFrom: {place} {f}\nIP: {ip or '?'}\n"
+             "Kick / ban / lock down from the Stream Deck's MC watch page.",
+             4, ["new", "sparkles"], head(name, uuid))
+        alert(f"new:{key}", "MinecraftNewPlayer", "warning",
+              f"New player {name} joined {server}",
+              f"{name} ({uuid or 'no uuid'}) joined for the first time from {place}, IP {ip or '?'}.",
+              minutes=24 * 60, player=name)
     elif new_country and len(seen) > 1:
         ntfy(f"\U0001F30D {name} joined from a NEW country {f}", f"{name} on {server} from {place}.\n"
              f"Seen before: {', '.join(seen[:-1])}. If that wasn't you, someone has the account.",
@@ -324,14 +332,15 @@ def on_leave(t, server, name, reason, src_id):
         return  # lost connection before ever logging in (e.g. a version mismatch)
     dur = t - o["since"]
     ev = {"_t": t, "event": {"kind": "leave", "severity": "info"},
-          "minecraft": {"player": o["name"], "uuid": o["uuid"], "known": o["known"], "server": server,
+          "minecraft": {"player": o["name"], "uuid": o["uuid"], "known": o["known"], "tier": o.get("tier"),
+                        "server": server,
                         "reason": reason, "session_s": int(dur), "game": "minecraft"},
           "message": f"{o['name']} left {server} after {hms(dur)} ({reason})"}
     record(ev, [src_id])
     ntfy(f"\U0001F534 {o['name']} left {server}", f"after {hms(dur)}: {reason}", 2, ["wave"],
          head(o["name"], o["uuid"]))
-    if not o["known"]:
-        alert(f"unknown:{key}", "MinecraftUnknownPlayer", "critical", f"Unknown player {o['name']} left",
+    if o.get("tier") == "new":
+        alert(f"new:{key}", "MinecraftNewPlayer", "warning", f"New player {o['name']} left",
               "They are offline now.", minutes=0, player=o["name"])
 
 
@@ -510,12 +519,12 @@ def save_state():
 def threat():
     t = now()
     reasons, level = [], "green"
-    unknown_on = [o["name"] for o in online.values() if not o["known"]]
-    if unknown_on:
-        level = "red"
-        reasons.append(f"unknown player online: {', '.join(unknown_on)}")
+    new_on = [o["name"] for o in online.values() if o.get("tier") == "new"]
+    if new_on:
+        level = "amber"
+        reasons.append(f"new player online: {', '.join(new_on)}")
     for key, (lab, ann, ends) in active_alerts.items():
-        if ends > t and lab["alertname"] != "MinecraftUnknownPlayer":
+        if ends > t and lab["alertname"] != "MinecraftNewPlayer":
             if lab["severity"] == "critical":
                 level = "red"
             elif level == "green":
