@@ -46,7 +46,7 @@ OBS_ACTIONS = {"obs-scene", "obs-record", "obs-stream", "obs-mute", "obs-request
 DISCORD_ACTIONS = {"discord-mute", "discord-deafen"}
 # Actions the session agent gets on BOTH edges (press and release).
 HOLD_ACTIONS = {"key-hold", "dictate"}
-HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack"}
+HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack", "runbook"}
 GAME_ACTIONS = {"game-server", "game-live", "game-backup"}
 GATE_ACTIONS = ({"page", "page-menu", "page-back", "rebuild", "claude-session", "claude-summary",
                  "claude-new", "claude-stop"} | HEALTH_ACTIONS | GAME_ACTIONS)
@@ -103,6 +103,7 @@ class Gate:
         self.prev_page = self.page  # where "Back" on the menu returns to
         self.pressed = set()
         self.held = {}  # key index -> hold action currently down
+        self.runbook_results = {}  # (host, name) -> {"state": running|ok|failed, ...}
         self.font_path = cfg["font"]
         self.mono_path = cfg["monoFont"]
         self.allow_uids = set(cfg.get("allowUids", [0]))
@@ -209,8 +210,85 @@ class Gate:
         half = (len(words) + 1) // 2
         return "".join(words[:half]) + ("\n" + "".join(words[half:]) if words[half:] else "")
 
+    # ---------------- runbooks ----------------
+
+    def runbooks(self):
+        return self.cfg.get("runbooks", {}).get("entries", [])
+
+    def runbooks_for(self, alerts):
+        out = []
+        for rb in self.runbooks():
+            for pat in rb.get("answers", []):
+                if any(self._labels_match(a["labels"], pat) for a in alerts):
+                    out.append(rb)
+                    break
+        return out
+
+    def runbook_look(self, spec, act):
+        key = (act["host"], act["name"])
+        rb = next((r for r in self.runbooks() if (r["host"], r["name"]) == key), None)
+        label = spec.get("label") or (rb or {}).get("label") or act["name"]
+        if not rb:
+            return "#181825", "#585b70", f"{label}\n?", True
+        if not self.cfg.get("runbooks", {}).get("enabled"):
+            return "#181825", "#585b70", label, True
+        res = self.runbook_results.get(key)
+        if res and res["state"] == "running":
+            return "#f9e2af", "#11111b", label + "\n...", False
+        if res and res["state"] == "failed":
+            return "#f38ba8", "#11111b", label + "\nFAILED", False
+        if res and res["state"] == "ok":
+            return "#1e1e2e", "#a6e3a1", label + "\nOK", False
+        if self.runbooks_for((self.app.get("health") or {}).get("alerts", [])) and rb in \
+                self.runbooks_for((self.app.get("health") or {}).get("alerts", [])):
+            return "#f9e2af", "#11111b", label, False  # an alert it answers is firing
+        return "#313244", "#cdd6f4", label, False
+
+    async def offer_runbook(self, rb, alerts=None, scope=""):
+        """Approval for one runbook. Allow = run it; the middle key hands the
+        alerts to a Claude session instead."""
+        key = (rb["host"], rb["name"])
+        if (self.runbook_results.get(key) or {}).get("state") == "running":
+            return
+        ap = Approval("runbook", f"Run {rb['name']} on {rb['host']}?", rb.get("description", ""),
+                      "deck key", summary=rb.get("label", rb["name"]).replace("\n", " "))
+        d = await self.ask(ap, timeout=120)
+        if d == "allow":
+            await self.run_runbook(rb)
+        elif d == "terminal" and alerts:
+            await self.ask_claude_about(alerts, scope)
+
+    async def run_runbook(self, rb):
+        rcfg = self.cfg["runbooks"]
+        key = (rb["host"], rb["name"])
+        self.runbook_results[key] = {"state": "running", "t": time.time()}
+        self.redraw()
+        log.info("runbook %s on %s: started (approved on the deck)", rb["name"], rb["host"])
+        argv = ["ssh", "-i", rcfg["keyFile"], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", f"UserKnownHostsFile={rcfg['knownHosts']}",
+                f"runbook@{rb['ip']}", rb["name"]]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out, _ = await asyncio.wait_for(proc.communicate(), rb.get("timeout", 300))
+            rc = proc.returncode
+        except (OSError, asyncio.TimeoutError) as e:
+            out, rc = str(e).encode(), -1
+        text = out.decode(errors="replace").strip()
+        state = "ok" if rc == 0 else "failed"
+        self.runbook_results[key] = {"state": state, "t": time.time(), "rc": rc}
+        log.info("runbook %s on %s: %s (rc %s)\n%s", rb["name"], rb["host"], state, rc, text[-2000:])
+        await self.send_agent({"action": {
+            "type": "notify",
+            "title": f"Runbook {rb['name']} on {rb['host']}: {state.upper()}",
+            "body": text[-1500:] or "(no output)"}})
+        self.redraw()
+
     def health_look(self, spec, act):
         t = act["type"]
+        if t == "runbook":
+            return self.runbook_look(spec, act)
         health = self.app.get("health") or {}
         label = spec.get("label", "")
         if not self.agent or not health.get("ok"):
@@ -258,7 +336,15 @@ class Gate:
                 return
             alerts = self.alerts_for(act)
             if alerts:
-                await self.ask_claude_about(alerts, act.get("scope", "this key"))
+                fixes = self.runbooks_for(alerts) if self.cfg.get("runbooks", {}).get("enabled") else []
+                if fixes:
+                    await self.offer_runbook(fixes[0], alerts, act.get("scope", "this key"))
+                else:
+                    await self.ask_claude_about(alerts, act.get("scope", "this key"))
+        elif t == "runbook":
+            rb = next((r for r in self.runbooks() if (r["host"], r["name"]) == (act["host"], act["name"])), None)
+            if rb and self.cfg.get("runbooks", {}).get("enabled"):
+                await self.offer_runbook(rb)
         elif t == "alert-inbox":
             a = self.newest_alert()
             if a:
@@ -730,6 +816,8 @@ class Gate:
         }
         if a.kind == "claude":
             buttons[base + cols // 2] = ("#313244", "#cdd6f4", "Ask in\nterminal")
+        if a.kind == "runbook":
+            buttons[base + cols // 2] = ("#313244", "#cdd6f4", "Ask\nClaude")
         if count:
             buttons[base + cols - 2] = ("#11111b", "#cdd6f4", count)
         for i in range(base, base + cols):
@@ -808,7 +896,7 @@ class Gate:
             base: "allow",
             base + cols - 1: "deny",
         }.get(idx)
-        if idx == base + cols // 2 and a.kind == "claude":
+        if idx == base + cols // 2 and a.kind in ("claude", "runbook"):
             decision = "terminal"
         if decision:
             log.info("approval %r -> %s (physical press)", a.title, decision)

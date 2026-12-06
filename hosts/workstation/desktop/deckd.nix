@@ -101,9 +101,49 @@
 # firewall is off, so 4455 is reachable from the LAN: keep authentication ON.
 #
 # Logs: journalctl -u deckd-gate / -u deckd-rebuild, journalctl --user -u deckd-session.
-{ config, pkgs, ... }:
+{ config, lib, pkgs, ... }:
 
 let
+  # Runbooks: catalog in /etc/nixos/runbooks.nix, hosts' IPs from fleet-hosts.nix.
+  runbookCatalog = import ../../../runbooks.nix;
+  fleetHosts = import ../../../fleet-hosts.nix;
+  runbookEntries = lib.concatLists (
+    lib.mapAttrsToList (
+      host: rbs:
+      lib.mapAttrsToList (
+        name: rb:
+        {
+          inherit host name;
+          inherit (rb) label description answers;
+          ip = fleetHosts.${host}.ip;
+        }
+      ) rbs
+    ) runbookCatalog.hosts
+  );
+  runbookKey = rb: {
+    inherit (rb) label;
+    action = {
+      type = "runbook";
+      inherit (rb) host name;
+    };
+  };
+  # Runbooks page: every runbook in catalog order, around nav (4) and status (14).
+  runbookSlots = [ 0 1 2 3 5 6 7 8 9 10 11 12 13 ];
+  runbookPage = lib.genList (
+    i:
+    if i == 4 then
+      nav
+    else if i == 14 then
+      status
+    else
+      let
+        pos = lib.lists.findFirstIndex (x: x == i) null runbookSlots;
+      in
+      if pos != null && pos < builtins.length runbookEntries then
+        runbookKey (builtins.elemAt runbookEntries pos)
+      else
+        null
+  ) 15;
   flake = "/etc/nixos";
   flakeHost = "nixos-kde";
   scene = name: label: {
@@ -251,6 +291,12 @@ let
     # discord.com/developers with OAuth2 redirect http://localhost. Kept out
     # of the repo; tokens cached in ~/.local/state/deckd/discord-token.json.
     discord.credentialsFile = "~/.config/deckd/discord.json";
+    runbooks = {
+      enabled = runbookCatalog.deckdKey != null;
+      keyFile = "/var/lib/deckd/runbook_ed25519";
+      knownHosts = "/var/lib/deckd/known_hosts";
+      entries = runbookEntries;
+    };
     health = {
       alertmanager = "https://alerts.mgmt.lan";
       interval = 30;
@@ -295,6 +341,7 @@ let
       claude = "Claude";
       health = "Health";
       misc = "Misc";
+      runbooks = "Runbooks";
       games = "Games";
       menu = "Pages";
     };
@@ -317,7 +364,7 @@ let
           action.type = "page-back";
         }
         (goto "games" "Games")
-        null
+        (goto "runbooks" "Runbooks")
         null
         null
         null
@@ -416,7 +463,7 @@ let
           };
         }
         (area "Other" { instance = "cloud1.*|play\\..*"; })
-        null
+        (goto "runbooks" "Fix it")
         status
       ];
       games = [
@@ -452,9 +499,22 @@ let
         null
         status
       ];
+      # One key per runbook (/etc/nixos/runbooks.nix); amber = an alert it
+      # answers is firing. Press -> Allow -> it runs over SSH as deckd.
+      runbooks = runbookPage;
       # Ideas go here as they come up.
       misc = [
-        null
+        {
+          label = "Kibana";
+          color = "#313244";
+          action = {
+            type = "exec";
+            argv = [
+              "xdg-open"
+              "http://192.168.1.230:5601"
+            ];
+          };
+        }
         null
         null
         null
@@ -503,10 +563,20 @@ in
   systemd.services.deckd-gate = {
     description = "Stream Deck gate (owns the deck, approvals, rebuild trigger)";
     wantedBy = [ "multi-user.target" ];
-    after = [ "systemd-udevd.service" ];
-    path = [ config.systemd.package ];
+    after = [
+      "systemd-udevd.service"
+      "deckd-runbook-key.service"
+    ];
+    path = [
+      config.systemd.package
+      pkgs.openssh # runbooks: ssh runbook@<host> <name>
+    ];
+    wants = [ "deckd-runbook-key.service" ];
     serviceConfig = {
       ExecStart = "${python}/bin/python3 -I ${./deckd/gate.py} ${configFile}";
+      # /var/lib/deckd: the runbook key (0600, deckd only) + known_hosts.
+      StateDirectory = "deckd";
+      StateDirectoryMode = "0755";
       User = "deckd";
       Group = "deckd";
       RuntimeDirectory = "deckd";
@@ -523,10 +593,32 @@ in
       RestrictAddressFamilies = [
         "AF_UNIX"
         "AF_NETLINK"
+        "AF_INET" # runbooks over SSH
+        "AF_INET6"
       ];
       LockPersonality = true;
       MemoryDenyWriteExecute = false; # PIL/ctypes
     };
+  };
+
+  # The runbook SSH key, made once by and for the deckd user. The private half
+  # never leaves /var/lib/deckd (0600, deckd); paste the .pub (world-readable)
+  # into runbooks.nix `deckdKey` and deploy the servers to trust it.
+  systemd.services.deckd-runbook-key = {
+    description = "Generate the Stream Deck runbook SSH key (once)";
+    serviceConfig = {
+      Type = "oneshot";
+      User = "deckd";
+      Group = "deckd";
+      StateDirectory = "deckd";
+      StateDirectoryMode = "0755";
+    };
+    script = ''
+      k=/var/lib/deckd/runbook_ed25519
+      [ -f "$k" ] || ${pkgs.openssh}/bin/ssh-keygen -q -t ed25519 -N "" -C deckd-runbooks@desktop -f "$k"
+      chmod 600 "$k"
+      chmod 644 "$k.pub"
+    '';
   };
 
   # The rebuild itself, as root. Mirrors system.autoUpgrade's nixos-upgrade unit.
@@ -595,6 +687,7 @@ in
     path = [
       pkgs.wl-clipboard
       pkgs.pipewire
+      pkgs.libnotify # runbook results
       "/etc/profiles/per-user/briggs"
       "/run/current-system/sw"
     ];

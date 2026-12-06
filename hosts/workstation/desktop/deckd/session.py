@@ -1115,6 +1115,11 @@ class Agent:
                 await self.game_post(act)
             elif t == "games-refresh":
                 self.games_kick.set()
+            elif t == "notify":
+                subprocess.Popen(["notify-send", "--app-name=Stream Deck", act.get("title", ""),
+                                  act.get("body", "")[:2000]], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
             elif t == "tmux-keys":
                 w = act.get("where") or {}
                 await self.run_out("tmux", "-S", self.tmux_socket(w), "send-keys",
