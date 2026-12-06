@@ -194,6 +194,52 @@ in
     '';
   };
 
+  # Claude's working access (approved by the user 2026-12-06): a scoped role +
+  # API key. No superuser, no security/user management, no index deletion.
+  # The key is minted once into /var/lib/elastic-claude/api-key (group users,
+  # 0640, so the deploy user can read it for the one-time copy to the desktop).
+  # The role is re-applied on every deploy. To revoke: invalidate the key
+  # (POST /_security/api_key/_invalidate {"name":"claude-operator"}) and delete
+  # the file; to rotate, just delete the file and redeploy.
+  systemd.services.elastic-claude-access = {
+    description = "Scoped Elastic/Kibana API key for Claude";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "elastic-kibana-password.service" ];
+    requires = [ "elastic-kibana-password.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      StateDirectory = "elastic-claude";
+      StateDirectoryMode = "0750";
+      Group = "users";
+    };
+    path = [ pkgs.curl pkgs.jq pkgs.coreutils ];
+    script = ''
+      . ${dir}/elastic.env
+      es() { curl -fsS -u "elastic:$ELASTIC_PASSWORD" -H 'Content-Type: application/json' "$@"; }
+      role='{
+        "cluster": ["monitor", "manage_index_templates", "manage_ilm", "manage_pipeline", "read_ilm"],
+        "indices": [
+          {"names": ["logs-*", ".alerts-*", "homelab-*"],
+           "privileges": ["read", "view_index_metadata", "monitor"]}
+        ],
+        "applications": [
+          {"application": "kibana-.kibana", "privileges": ["all"], "resources": ["space:default"]}
+        ]
+      }'
+      es -X PUT http://127.0.0.1:9200/_security/role/claude_operator -d "$role"; echo
+      k=/var/lib/elastic-claude/api-key
+      if [ ! -s "$k" ]; then
+        es -X POST http://127.0.0.1:9200/_security/api_key \
+          -d "{\"name\": \"claude-operator\", \"role_descriptors\": {\"claude_operator\": $role}}" \
+          | jq -r .encoded > "$k.tmp"
+        mv "$k.tmp" "$k"
+        echo "minted a new claude-operator API key"
+      fi
+      chgrp users "$k"; chmod 0640 "$k"
+    '';
+  };
+
   # Kibana alerts -> mgmt's Alertmanager (see am-bridge.py for why a bridge).
   systemd.services.kibana-am-bridge = {
     description = "Forward active Kibana alerts to Alertmanager; serve :9201/status";
