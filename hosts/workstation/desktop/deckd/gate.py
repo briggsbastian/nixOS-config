@@ -46,7 +46,7 @@ OBS_ACTIONS = {"obs-scene", "obs-record", "obs-stream", "obs-mute", "obs-request
 DISCORD_ACTIONS = {"discord-mute", "discord-deafen"}
 # Actions the session agent gets on BOTH edges (press and release).
 HOLD_ACTIONS = {"key-hold", "dictate"}
-HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack", "runbook"}
+HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack", "runbook", "deploy"}
 GAME_ACTIONS = {"game-server", "game-live", "game-backup"}
 GATE_ACTIONS = ({"page", "page-menu", "page-back", "rebuild", "claude-session", "claude-summary",
                  "claude-new", "claude-stop"} | HEALTH_ACTIONS | GAME_ACTIONS)
@@ -104,6 +104,8 @@ class Gate:
         self.pressed = set()
         self.held = {}  # key index -> hold action currently down
         self.runbook_results = {}  # (host, name) -> {"state": running|ok|failed, ...}
+        self.deploys = {}  # host -> idle|running|ok|failed
+        self.deploy_started = {}
         self.font_path = cfg["font"]
         self.mono_path = cfg["monoFont"]
         self.allow_uids = set(cfg.get("allowUids", [0]))
@@ -285,8 +287,75 @@ class Gate:
             "body": text[-1500:] or "(no output)"}})
         self.redraw()
 
+    # ---------------- fleet deploys ----------------
+
+    def deploy_look(self, spec, act):
+        st = self.deploys.get(act["host"], "idle")
+        label = spec.get("label", act["host"])
+        look = {"running": ("#f9e2af", "#11111b", label + "\n..."),
+                "ok": ("#1e1e2e", "#a6e3a1", label + "\nOK"),
+                "failed": ("#f38ba8", "#11111b", label + "\nFAILED")}
+        return look.get(st, ("#313244", "#cdd6f4", label)) + (False,)
+
+    async def run_deploy(self, host):
+        if self.deploys.get(host) == "running" or host not in self.cfg.get("deploy", {}).get("hosts", []):
+            return
+        extra = " World backup first." if host == "hacktop" else ""
+        ap = Approval("generic", f"Deploy {host}?",
+                      f"Builds /etc/nixos as it is now (uncommitted changes included) for {host}, "
+                      f"copies it, dry-activates, then switches.{extra} "
+                      "Output: journalctl -u deckd-deploy@" + host,
+                      "deck key", summary=f"Switch {host} to the current config")
+        if await self.ask(ap, timeout=120) != "allow":
+            return
+        proc = await asyncio.create_subprocess_exec(
+            "systemctl", "start", "--no-block", f"deckd-deploy@{host}.service",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, err = await proc.communicate()
+        if proc.returncode:
+            log.error("deploy %s: %s", host, err.decode().strip())
+            self.deploys[host] = "failed"
+        else:
+            log.info("deploy %s started (approved on the deck)", host)
+            self.deploys[host] = "running"
+            self.deploy_started[host] = time.monotonic()
+        self.redraw()
+
+    async def watch_deploys(self):
+        d = self.cfg.get("deploy", {})
+        while d.get("hosts"):
+            changed = False
+            for host in d["hosts"]:
+                proc = await asyncio.create_subprocess_exec(
+                    "systemctl", "show", "-p", "ActiveState", "--value", f"deckd-deploy@{host}.service",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                out, _ = await proc.communicate()
+                active = out.decode().strip()
+                if active in ("activating", "active", "deactivating"):
+                    st = "running"
+                elif self.deploys.get(host) == "running" and \
+                        time.monotonic() - self.deploy_started.get(host, 0) < 5:
+                    st = "running"  # started a moment ago, not visible yet
+                else:
+                    try:
+                        with open(f"{d['resultDir']}/{host}.result") as f:
+                            res = f.read().split()
+                        st = "ok" if len(res) > 1 and res[1] == "success" else "failed"
+                    except OSError:
+                        st = "idle"
+                if self.deploys.get(host) != st:
+                    if self.deploys.get(host) == "running":
+                        log.info("deploy %s -> %s", host, st)
+                    self.deploys[host] = st
+                    changed = True
+            if changed:
+                self.redraw()
+            await asyncio.sleep(3)
+
     def health_look(self, spec, act):
         t = act["type"]
+        if t == "deploy":
+            return self.deploy_look(spec, act)
         if t == "runbook":
             return self.runbook_look(spec, act)
         health = self.app.get("health") or {}
@@ -341,6 +410,8 @@ class Gate:
                     await self.offer_runbook(fixes[0], alerts, act.get("scope", "this key"))
                 else:
                     await self.ask_claude_about(alerts, act.get("scope", "this key"))
+        elif t == "deploy":
+            await self.run_deploy(act["host"])
         elif t == "runbook":
             rb = next((r for r in self.runbooks() if (r["host"], r["name"]) == (act["host"], act["name"])), None)
             if rb and self.cfg.get("runbooks", {}).get("enabled"):
@@ -1170,6 +1241,13 @@ class Gate:
             return {"decision": d, "answers": a.answers}
         if op == "rebuild":
             return {"decision": await self.request_rebuild(req.get("source", "request"))}
+        if op == "deploy":
+            # Same as pressing the host's key on the Deploy page: shows the
+            # approval; only an Allow starts deckd-deploy@<host>.
+            self.loop.create_task(self.run_deploy(req["host"]))
+            return {"requested": req["host"]}
+        if op == "deploy-status":
+            return {"deploys": self.deploys}
         if op == "rebuild-status":
             return {"rebuild": self.rebuild}
         raise KeyError(f"unknown op {op!r}")
@@ -1256,6 +1334,7 @@ async def main(cfg_path):
         asyncio.create_task(gate.watch_device()),
         asyncio.create_task(gate.watch_rebuild()),
         asyncio.create_task(gate.animate()),
+        asyncio.create_task(gate.watch_deploys()),
     ]
     await stop.wait()
     for t in tasks:

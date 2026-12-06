@@ -145,6 +145,19 @@ let
         null
   ) 15;
   flake = "/etc/nixos";
+  # Held nixpkgs bumps: deploy these hosts against the nixpkgs-stable they run
+  # today (a newer one means a new kernel/JDK -> server restart + reboot). Drop
+  # an entry to let that host take the tree's lock.
+  deployPins = {
+    hacktop = "github:NixOS/nixpkgs/6d65bfc1bcef2ef39a239d38e577e92a89fb0f07";
+    media = "github:NixOS/nixpkgs/6d65bfc1bcef2ef39a239d38e577e92a89fb0f07";
+  };
+  deployHosts = [
+    "mgmt"
+    "media"
+    "hacktop"
+    "elastic"
+  ];
   flakeHost = "nixos-kde";
   scene = name: label: {
     inherit label;
@@ -291,6 +304,10 @@ let
     # discord.com/developers with OAuth2 redirect http://localhost. Kept out
     # of the repo; tokens cached in ~/.local/state/deckd/discord-token.json.
     discord.credentialsFile = "~/.config/deckd/discord.json";
+    deploy = {
+      hosts = deployHosts;
+      resultDir = "/var/lib/deckd-deploy";
+    };
     runbooks = {
       enabled = runbookCatalog.deckdKey != null;
       keyFile = "/var/lib/deckd/runbook_ed25519";
@@ -342,6 +359,7 @@ let
       health = "Health";
       misc = "Misc";
       runbooks = "Runbooks";
+      deploy = "Deploy";
       games = "Games";
       menu = "Pages";
     };
@@ -365,7 +383,7 @@ let
         }
         (goto "games" "Games")
         (goto "runbooks" "Runbooks")
-        null
+        (goto "deploy" "Deploy")
         null
         null
         null
@@ -502,6 +520,29 @@ let
       # One key per runbook (/etc/nixos/runbooks.nix); amber = an alert it
       # answers is firing. Press -> Allow -> it runs over SSH as deckd.
       runbooks = runbookPage;
+      # One key per server: press -> Allow -> deckd-deploy@<host>.
+      deploy = lib.genList (
+        i:
+        if i == 4 then
+          nav
+        else if i == 14 then
+          status
+        else
+          let
+            slots = [ 0 1 2 3 5 6 7 8 9 10 11 12 13 ];
+            pos = lib.lists.findFirstIndex (x: x == i) null slots;
+          in
+          if pos != null && pos < builtins.length deployHosts then
+            {
+              label = "Deploy\n${builtins.elemAt deployHosts pos}";
+              action = {
+                type = "deploy";
+                host = builtins.elemAt deployHosts pos;
+              };
+            }
+          else
+            null
+      ) 15;
       # Ideas go here as they come up.
       misc = [
         {
@@ -605,7 +646,7 @@ in
   # never leaves /var/lib/deckd (0600, deckd); paste the .pub (world-readable)
   # into runbooks.nix `deckdKey` and deploy the servers to trust it.
   systemd.services.deckd-runbook-key = {
-    description = "Generate the Stream Deck runbook SSH key (once)";
+    description = "Generate the Stream Deck runbook + deploy SSH keys (once)";
     serviceConfig = {
       Type = "oneshot";
       User = "deckd";
@@ -614,10 +655,12 @@ in
       StateDirectoryMode = "0755";
     };
     script = ''
-      k=/var/lib/deckd/runbook_ed25519
-      [ -f "$k" ] || ${pkgs.openssh}/bin/ssh-keygen -q -t ed25519 -N "" -C deckd-runbooks@desktop -f "$k"
-      chmod 600 "$k"
-      chmod 644 "$k.pub"
+      for n in runbook deploy; do
+        k=/var/lib/deckd/''${n}_ed25519
+        [ -f "$k" ] || ${pkgs.openssh}/bin/ssh-keygen -q -t ed25519 -N "" -C deckd-$n@desktop -f "$k"
+        chmod 600 "$k"
+        chmod 644 "$k.pub"
+      done
     '';
   };
 
@@ -663,11 +706,73 @@ in
     script = "${config.system.build.nixos-rebuild}/bin/nixos-rebuild switch --flake ${flake}#${flakeHost}";
   };
 
+  # Fleet deploys from the deck: deckd-deploy@<host> builds /etc/nixos (with the
+  # per-host pins below), copies the closure and switches, as the deckd user
+  # with its own deploy key (trusted by every server's `deploy` user, see
+  # modules/deploy-user.nix). Same trust as deckd-rebuild: polkit lets only
+  # the gate start it, and the gate only does so after an Allow on the deck.
+  systemd.services."deckd-deploy@" = {
+    description = "Deploy %i from the Stream Deck";
+    restartIfChanged = false;
+    unitConfig.X-StopOnRemoval = false;
+    serviceConfig = {
+      Type = "oneshot";
+      User = "deckd";
+      Group = "deckd";
+      StateDirectory = "deckd-deploy";
+      CacheDirectory = "deckd-deploy";
+      ExecStopPost = "${pkgs.writeShellScript "deckd-deploy-result" ''
+        echo "$INVOCATION_ID $SERVICE_RESULT $EXIT_STATUS" > "/var/lib/deckd-deploy/$1.result"
+      ''} %i";
+    };
+    environment = {
+      HOME = "/var/lib/deckd-deploy";
+      XDG_CACHE_HOME = "/var/cache/deckd-deploy";
+      NIX_SSHOPTS = "-i /var/lib/deckd/deploy_ed25519 -o BatchMode=yes -o UserKnownHostsFile=/var/lib/deckd/known_hosts -o StrictHostKeyChecking=accept-new";
+    };
+    path = with pkgs; [
+      coreutils
+      gitMinimal
+      openssh
+      config.nix.package.out
+    ];
+    scriptArgs = "%i";
+    script = ''
+      set -euo pipefail
+      host="$1"
+      printf '[safe]\n\tdirectory = ${flake}\n' > "$HOME/.gitconfig"
+      ${lib.concatStrings (lib.mapAttrsToList (h: ip: ''
+        [ "$host" = ${h} ] && ip=${ip}
+      '') (lib.mapAttrs (_: v: v.ip) fleetHosts))}
+      : "''${ip:?unknown host $host}"
+      pin=()
+      ${lib.concatStrings (lib.mapAttrsToList (h: rev: ''
+        [ "$host" = ${h} ] && pin=(--override-input nixpkgs-stable ${rev})
+      '') deployPins)}
+      ssh_() { ssh $NIX_SSHOPTS "deploy@$ip" "$@"; }
+      echo "== building $host ''${pin[*]}"
+      out=$(nix build --no-link --print-out-paths "''${pin[@]}" "${flake}#nixosConfigurations.$host.config.system.build.toplevel")
+      echo "== $out"
+      nix copy --to "ssh://deploy@$ip" "$out"
+      echo "== dry-activate"
+      ssh_ "sudo $out/bin/switch-to-configuration dry-activate" 2>&1 | grep -E "would (stop|restart|start)" || true
+      if [ "$host" = hacktop ]; then
+        echo "== hacktop: world backup first"
+        ssh_ "sudo /run/current-system/sw/bin/systemd-run --wait --quiet systemctl start minecraft-backup.service"
+      fi
+      echo "== switch"
+      ssh_ "sudo /run/current-system/sw/bin/nix-env -p /nix/var/nix/profiles/system --set $out && sudo $out/bin/switch-to-configuration switch"
+      ssh_ "systemctl --failed --no-legend" || true
+      echo "== done"
+    '';
+  };
+
   # Only the gate's user may start the rebuild, and only start it.
   security.polkit.extraConfig = ''
     polkit.addRule(function(action, subject) {
       if (action.id == "org.freedesktop.systemd1.manage-units" &&
-          action.lookup("unit") == "deckd-rebuild.service" &&
+          (action.lookup("unit") == "deckd-rebuild.service" ||
+           /^deckd-deploy@[a-z0-9]+\.service$/.test(action.lookup("unit"))) &&
           action.lookup("verb") == "start" &&
           subject.user == "deckd") {
         return polkit.Result.YES;

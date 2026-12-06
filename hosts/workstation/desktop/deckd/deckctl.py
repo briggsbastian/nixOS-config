@@ -3,6 +3,7 @@
   deckctl rebuild             ask for a rebuild; on Allow, follow it to the end
                               (exit 0 ok, 1 failed, 3 denied/timed out)
   deckctl rebuild-status      idle | running | ok | failed
+  deckctl deploy HOST         ask to deploy a server; on Allow, follow it to the end
   deckctl approve TITLE [DETAIL]
                               exit 0 allow, 1 deny, 3 timeout/terminal
   deckctl status STATE [LABEL]   show a Claude status key (working/waiting/idle/gone)
@@ -177,6 +178,27 @@ def main(argv):
                       "detail": args[1] if len(args) > 1 else ""})
             print(r.get("decision"))
             return {"allow": 0, "deny": 1}.get(r.get("decision"), 3)
+        if cmd == "deploy":
+            host = args[0]
+            print(f"waiting for a press on the Stream Deck (deploy {host}) ...", file=sys.stderr, flush=True)
+            call({"op": "deploy", "host": host}, 5)
+            seen_running = False
+            for _ in range(900):  # up to ~45 min, builds included
+                time.sleep(3)
+                try:
+                    st = call({"op": "deploy-status"}, 5).get("deploys", {}).get(host)
+                except OSError:
+                    continue  # the gate restarts when the desktop itself is deployed
+                if st == "running":
+                    seen_running = True
+                elif not seen_running and _ > 45:  # past the 2-min approval window
+                    print("deploy not started (denied or timed out)", file=sys.stderr)
+                    return 3
+                elif seen_running and st in ("ok", "failed"):
+                    print(st)
+                    return 0 if st == "ok" else 1
+            print("no deploy happened (denied or timed out)", file=sys.stderr)
+            return 3
         if cmd == "rebuild-status":
             print(call({"op": "rebuild-status"}, 5).get("rebuild"))
             return 0
