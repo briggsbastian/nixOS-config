@@ -24,6 +24,7 @@ Usage: gate.py <config.json>
 """
 
 import asyncio
+import calendar
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ import struct
 import sys
 import textwrap
 import time
+import urllib.request
 import uuid
 
 from PIL import Image, ImageDraw, ImageFont
@@ -48,8 +50,11 @@ DISCORD_ACTIONS = {"discord-mute", "discord-deafen"}
 HOLD_ACTIONS = {"key-hold", "dictate"}
 HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack", "runbook", "deploy", "elastic-health"}
 GAME_ACTIONS = {"game-server", "game-live", "game-backup"}
+# Minecraft watch: mc-watch on the Elastic VM (who's on, from where, probes).
+MC_ACTIONS = {"mc-threat", "mc-player", "mc-event", "mc-lockdown"}
+HEADS_DIR = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/deckd"), "heads")
 GATE_ACTIONS = ({"page", "page-menu", "page-back", "rebuild", "claude-session", "claude-summary",
-                 "claude-new", "claude-stop"} | HEALTH_ACTIONS | GAME_ACTIONS)
+                 "claude-new", "claude-stop"} | HEALTH_ACTIONS | GAME_ACTIONS | MC_ACTIONS)
 
 CLAUDE_COLORS = {
     "working": ("#89b4fa", "#11111b"),
@@ -120,6 +125,8 @@ class Gate:
         self.await_new_run = False  # started a run; ignore the old result
         self.game_asking = False  # a game start/stop approval is on the deck
         self._cache = {}
+        self._head_fetching = set()
+        self.mc_asking = False
 
     # ---------------- what a key looks like ----------------
 
@@ -155,6 +162,8 @@ class Gate:
             return self.health_look(spec, act)
         if t in GAME_ACTIONS:
             return self.game_look(spec, act)
+        if t in MC_ACTIONS:
+            return self.mc_look(spec, act)[:4]
         if t == "rebuild":
             label, colors = REBUILD_LOOK[self.rebuild]
             if colors:
@@ -493,6 +502,198 @@ class Gate:
     @staticmethod
     def _game_up(s):
         return s.get("state") in ("active", "activating")
+
+    # ---------------- Minecraft watch ----------------
+
+    def _mc(self):
+        m = self.app.get("minecraft") or {}
+        return m if (self.agent and m.get("ok")) else None
+
+    def mc_alarm_visible(self):
+        """An intruder alarm key is on the current page: keep it flashing."""
+        m = self._mc()
+        if not m or m.get("threat") != "red":
+            return False
+        return any(((k or {}).get("action") or {}).get("type") in ("mc-threat", "mc-player")
+                   for k in self.cfg["pages"].get(self.page, []))
+
+    def mc_head(self, uuid_):
+        """A cached player face (fetched from mc-heads.net in the background)."""
+        if not uuid_ or not re.fullmatch(r"[0-9a-f-]{32,36}", uuid_):
+            return None
+        path = os.path.join(HEADS_DIR, uuid_ + ".png")
+        if os.path.exists(path):
+            return path
+        if uuid_ not in self._head_fetching:  # one try per gate run
+            self._head_fetching.add(uuid_)
+            self.loop.run_in_executor(None, self._fetch_head, uuid_, path)
+        return None
+
+    def _fetch_head(self, uuid_, path):
+        try:
+            os.makedirs(HEADS_DIR, exist_ok=True)
+            req = urllib.request.Request(f"https://mc-heads.net/avatar/{uuid_}/72.png",
+                                         headers={"User-Agent": "deckd"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = r.read(300_000)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            Image.open(tmp).verify()
+            os.replace(tmp, path)
+            self.loop.call_soon_threadsafe(self.redraw)
+        except Exception as e:  # noqa: BLE001 - a missing face is cosmetic
+            log.warning("player head %s: %s", uuid_, e)
+
+    def _mc_slot(self, act, key):
+        m = self._mc() or {}
+        items = m.get(key) or []
+        slot = act.get("slot", 0)
+        return items[slot] if slot < len(items) else None
+
+    def dynamic_icon(self, spec):
+        act = (spec or {}).get("action") or {}
+        t = act.get("type")
+        if t == "mc-player":
+            o = self._mc_slot(act, "online")
+            return self.mc_head((o or {}).get("uuid"))
+        if t == "mc-event":
+            e = self._mc_slot(act, "recent")
+            if e and e["event"]["kind"] in ("join", "leave"):
+                return self.mc_head((e.get("minecraft") or {}).get("uuid"))
+        return None
+
+    @staticmethod
+    def _ago(s):
+        s = max(0, int(s))
+        return f"{s // 86400}d" if s >= 86400 else f"{s // 3600}h" if s >= 3600 else \
+            f"{s // 60}m" if s >= 60 else f"{s}s"
+
+    MC_EVENT_LOOK = {  # kind -> (bg, fg, first line)
+        "join": ("#1e1e2e", "#a6e3a1", "in"),
+        "leave": ("#1e1e2e", "#7f849c", "out"),
+        "probe": ("#1e1e2e", "#f9e2af", "knock"),
+        "auth_fail": ("#f38ba8", "#11111b", "REFUSED"),
+        "scan": ("#cba6f7", "#11111b", "SCAN"),
+        "op": ("#f38ba8", "#11111b", "OP"),
+        "command": ("#313244", "#fab387", "cmd"),
+    }
+
+    def mc_look(self, spec, act):
+        """-> (bg, fg, label, offline, icon)"""
+        t = act["type"]
+        if t == "mc-lockdown":
+            return "#45475a", "#f38ba8", "LOCK\nDOWN", False, None
+        m = self._mc()
+        flash = int(time.monotonic() * 2) % 2 == 0
+        if not m:
+            return ("#181825", "#585b70", "MC watch\n?" if t == "mc-threat" else "", t == "mc-threat", None)
+        online = m.get("online") or []
+        if t == "mc-threat":
+            level, reasons = m.get("threat"), m.get("reasons") or []
+            c = m.get("counts_24h") or {}
+            if level == "red":
+                intruder = any(not o.get("known") for o in online)
+                bg, fg = ("#f38ba8", "#11111b") if flash else ("#11111b", "#f38ba8")
+                return bg, fg, "INTRUDER" if intruder else "MC\nALERT", False, None
+            if level == "amber":
+                return "#f9e2af", "#11111b", f"MC watch\n{len(reasons)} alert{'s' if len(reasons) != 1 else ''}", False, None
+            sub = f"{len(online)} on" if online else "quiet"
+            knocks = c.get("probe", 0)
+            return "#1e1e2e", "#a6e3a1", f"MC watch\n{sub}" + (f"\n{knocks} knocks" if knocks else ""), False, None
+        if t == "mc-player":
+            o = self._mc_slot(act, "online")
+            if not o:
+                return "#11111b", "#313244", "", False, None
+            name = o["name"][:10]
+            if not o.get("known"):
+                bg, fg = ("#f38ba8", "#11111b") if flash else ("#11111b", "#f38ba8")
+                return bg, fg, f"{name}\n???", False, None
+            return "#1e1e2e", "#a6e3a1", f"{name}\n{self._ago(o.get('for_s', 0))}", False, None
+        # mc-event
+        e = self._mc_slot(act, "recent")
+        if not e:
+            return "#11111b", "#313244", "", False, None
+        kind = e["event"]["kind"]
+        bg, fg, first = self.MC_EVENT_LOOK.get(kind, ("#313244", "#cdd6f4", kind))
+        mc, src = e.get("minecraft") or {}, e.get("source") or {}
+        who = mc.get("player") or (src.get("geo") or {}).get("country_iso_code") or src.get("ip", "?")
+        if kind in ("join", "auth_fail") and not mc.get("known"):
+            bg, fg = "#f38ba8", "#11111b"
+        try:
+            when = time.time() - calendar.timegm(time.strptime(e["@timestamp"][:19], "%Y-%m-%dT%H:%M:%S"))
+        except (ValueError, KeyError):
+            when = 0
+        return bg, fg, f"{first}\n{str(who)[:10]}\n{self._ago(when)}", False, None
+
+    def mc_alias(self):
+        g = self._games() or {}
+        p = g.get("players") or {}
+        if p.get("alias"):
+            return p["alias"]
+        live = [s for s in g.get("servers", []) if s.get("kind") == "minecraft" and s.get("state") == "active"]
+        return live[0]["alias"] if live else None
+
+    async def run_mc_action(self, act):
+        t = act["type"]
+        m = self._mc()
+        if t == "mc-threat":
+            if act.get("goto") and act["goto"] in self.cfg["pages"]:
+                self.goto(act["goto"])
+            else:
+                await self.send_agent({"action": {"type": "exec", "argv": [
+                    "xdg-open", self.cfg.get("minecraft", {}).get("dashboard", "https://kibana.mgmt.lan")]}})
+            return
+        if t == "mc-event":
+            e = self._mc_slot(act, "recent")
+            if e:
+                src = e.get("source") or {}
+                extra = "\n".join(x for x in (
+                    f"IP {src['ip']}" if src.get("ip") else "",
+                    f"network: {(src.get('as') or {}).get('organization_name')}" if (src.get("as") or {}).get(
+                        "organization_name") else "",
+                    e.get("@timestamp", "")) if x)
+                await self.send_agent({"action": {"type": "notify", "title": "Minecraft",
+                                                  "body": f"{e.get('message', '')}\n{extra}"}})
+            return
+        if self.mc_asking or not m:
+            return
+        alias = self.mc_alias()
+        if not alias:
+            log.info("mc action: no Minecraft server is up")
+            return
+        known = m.get("known") or []
+        if t == "mc-player":
+            o = self._mc_slot(act, "online")
+            if not o or not re.fullmatch(r"\w{1,16}", o["name"]):
+                return
+            name = o["name"]
+            if o.get("known"):
+                title, detail = f"Kick {name}?", f"{name} is a known player. Kick them from {alias} (they can rejoin)."
+                cmds = [f"kick {name} Kicked from the Stream Deck"]
+            else:
+                title = f"Kick + ban {name}?"
+                detail = (f"{name} is NOT a known player (joined from {o.get('where', '?')}). "
+                          f"Kick them from {alias} and ban the account so they can't come back.")
+                cmds = [f"ban {name} Not a known player", f"kick {name} Not a known player"]
+        else:  # mc-lockdown
+            outsiders = [o["name"] for o in m.get("online", []) if not o.get("known")
+                         and re.fullmatch(r"\w{1,16}", o["name"])]
+            title = "LOCK DOWN Minecraft?"
+            detail = (f"Whitelist ON for {alias}: only {', '.join(known)} can join"
+                      + (f"; kicks {', '.join(outsiders)}" if outsiders else "")
+                      + ". Lasts until the server restarts (make it permanent in the pack's .nix).")
+            cmds = ["whitelist on"] + [f"whitelist add {k}" for k in known] + \
+                [f"kick {n} Server locked down" for n in outsiders] + ["whitelist reload"]
+        ap = Approval("generic", title, detail, "deck key", summary=title)
+        self.mc_asking = True
+        try:
+            decision = await self.ask(ap, timeout=60)
+        finally:
+            self.mc_asking = False
+        log.info("mc %s -> %s", title, decision)
+        if decision == "allow":
+            await self.send_agent({"action": {"type": "mc-console", "alias": alias, "commands": cmds}})
 
     def _games(self):
         g = self.app.get("games") or {}
@@ -966,7 +1167,7 @@ class Gate:
                         if self.blink_on(spec):  # flash: swap colours
                             bg, fg = "#f5e0dc", "#11111b"
                         img = self.key_image(bg, fg, label, idx in self.pressed,
-                                             spec.get("icon"), self.bar_for(spec))
+                                             spec.get("icon") or self.dynamic_icon(spec), self.bar_for(spec))
                         self.deck.set_key_image(idx, img)
                     else:
                         self.deck.set_key_image(idx, None)
@@ -1071,6 +1272,8 @@ class Gate:
             await self.run_health_action(act)
         elif t in GAME_ACTIONS:
             await self.run_game_action(act)
+        elif t in MC_ACTIONS:
+            await self.run_mc_action(act)
         elif t == "claude-new":
             # Open the new session next to the existing ones (same tmux
             # session) if there are any; the agent works out the rest.
@@ -1187,7 +1390,7 @@ class Gate:
             if self.blink and time.monotonic() > self.blink["until"]:
                 self.blink = None
                 self.redraw()
-            if self.blink and self.deck and not self.approvals:
+            if (self.blink or self.mc_alarm_visible()) and self.deck and not self.approvals:
                 phase = int(time.monotonic() * 2) % 2
                 if phase != getattr(self, "_blink_phase", None):
                     self._blink_phase = phase

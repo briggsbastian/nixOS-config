@@ -144,6 +144,15 @@ in
 
     agent.enable = lib.mkEnableOption "the SIEM-lite log shipper (Alloy: systemd journal -> central Loki)";
 
+    agent.elasticIp = lib.mkOption {
+      type = lib.types.str;
+      default = "192.168.1.230";
+      description = ''
+        Address elastic.mgmt.lan is pinned to in /etc/hosts (no DNS needed to
+        ship logs). cloud1 sets mgmt's tunnel address: mgmt relays :4319 to the
+        Elastic VM, and TLS stays end to end.
+      '';
+    };
     agent.shadowOtlpEndpoint = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       # TLS since 2026-12-06 (plain HTTP let Suricata see, and alert on, log
@@ -293,7 +302,7 @@ in
       # Resolve the Elastic intake without DNS (log shipping shouldn't stop
       # when AdGuard does). On mgmt this also lets step-ca reach the box for
       # its ACME check.
-      networking.hosts."192.168.1.230" = lib.mkIf (cfg.agent.shadowOtlpEndpoint != null) [ "elastic.mgmt.lan" ];
+      networking.hosts.${cfg.agent.elasticIp} = lib.mkIf (cfg.agent.shadowOtlpEndpoint != null) [ "elastic.mgmt.lan" ];
     })
 
     # Liveness line for the "newest log per host" check (see agent.heartbeat).

@@ -42,13 +42,35 @@
   networking.firewall = lib.mkMerge [
     (lib.mkIf config.networking.nftables.enable {
       extraInputRules = ''
-        ip saddr 10.100.0.1/32 tcp dport 3100 accept
+        ip saddr 10.100.0.1/32 tcp dport { 3100, 4319 } accept
       '';
     })
     (lib.mkIf (!config.networking.nftables.enable) {
       extraCommands = ''
         iptables -A nixos-fw -p tcp -s 10.100.0.1/32 --dport 3100 -j nixos-fw-accept
+        iptables -A nixos-fw -p tcp -s 10.100.0.1/32 --dport 4319 -j nixos-fw-accept
       '';
     })
   ];
+
+  # cloud1 -> Elastic log relay: cloud1 can only reach us over the tunnel, so
+  # relay TCP 10.100.0.3:4319 to the Elastic VM's OTLP/TLS listener. Plain TCP
+  # relay: TLS (step-ca cert for elastic.mgmt.lan) stays end to end, mgmt sees
+  # ciphertext only. Bound to the tunnel address alone (FreeBind: the socket
+  # can come up before wg-mc does).
+  systemd.sockets.elastic-relay = {
+    wantedBy = [ "sockets.target" ];
+    listenStreams = [ "10.100.0.3:4319" ];
+    socketConfig.FreeBind = true;
+  };
+  systemd.services.elastic-relay = {
+    description = "Relay cloud1's log shipping to the Elastic VM";
+    serviceConfig = {
+      ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min 192.168.1.230:4319";
+      DynamicUser = true;
+      PrivateTmp = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+    };
+  };
 }

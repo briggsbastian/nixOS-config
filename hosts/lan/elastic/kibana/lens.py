@@ -72,13 +72,14 @@ def table(title, id_, query, rows, metrics, data_view=None):
 
 
 def dashboard(id_, title, description, panels, time_from="now-24h"):
-    """panels: [(object id, x, y, w, h)] on Kibana's 48-column grid."""
+    """panels: [(object id, x, y, w, h[, saved-object type])] on Kibana's 48-column grid."""
     panels_json, refs = [], []
-    for n, (oid, x, y, w, h) in enumerate(panels, 1):
+    for n, (oid, x, y, w, h, *kind) in enumerate(panels, 1):
+        kind = kind[0] if kind else "lens"
         pid = f"p{n}"
-        panels_json.append({"type": "lens", "panelIndex": pid, "gridData": {"x": x, "y": y, "w": w, "h": h, "i": pid},
+        panels_json.append({"type": kind, "panelIndex": pid, "gridData": {"x": x, "y": y, "w": w, "h": h, "i": pid},
                             "embeddableConfig": {}, "panelRefName": f"panel_{pid}"})
-        refs.append({"name": f"panel_{pid}", "type": "lens", "id": oid})
+        refs.append({"name": f"panel_{pid}", "type": kind, "id": oid})
     return {
         "id": id_, "type": "dashboard", "typeMigrationVersion": "8.9.0", "coreMigrationVersion": "8.8.0",
         "attributes": {

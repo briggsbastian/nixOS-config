@@ -7,6 +7,7 @@
     ./disko.nix
     ./hardware-configuration.nix
     ./elastic.nix
+    ./minecraft.nix
   ];
 
   networking.hostName = "elastic";

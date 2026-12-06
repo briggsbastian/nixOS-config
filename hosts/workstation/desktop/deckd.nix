@@ -160,8 +160,21 @@ let
     "media"
     "hacktop"
     "elastic"
+    "cloud1" # trusts the deck's deploy key once deployed with it (2026-12-06)
   ];
   flakeHost = "nixos-kde";
+  mcPlayer = slot: {
+    action = {
+      type = "mc-player";
+      inherit slot;
+    };
+  };
+  mcEvent = slot: {
+    action = {
+      type = "mc-event";
+      inherit slot;
+    };
+  };
   scene = name: label: {
     inherit label;
     action = {
@@ -321,6 +334,7 @@ let
         "media"
         "hacktop"
         "elastic"
+        "cloud1" # via mgmt's tunnel relay (since 2026-12-06)
       ];
       staleAfter = 900; # amber after 15 min without a log line
       redAfter = 3600; # red after an hour
@@ -344,6 +358,17 @@ let
     games = {
       api = "https://mgmt.lan/api/games";
       interval = 10;
+    };
+    # mc-watch on the Elastic VM (hosts/lan/elastic/minecraft.nix): who's on,
+    # from where, who knocks. Anything critical (unknown player, OP granted)
+    # or suspicious (refused logins, a port scan) takes over the deck and
+    # pops up on the desktop; critical also sounds the alarm.
+    minecraft = {
+      statusUrl = "http://192.168.1.230:9202/status";
+      interval = 4;
+      page = "minecraft";
+      dashboard = "https://kibana.mgmt.lan/app/dashboards#/view/minecraft";
+      alarmSound = "${pkgs.sound-theme-freedesktop}/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga";
     };
     claude = {
       bin = "/etc/profiles/per-user/briggs/bin/claude";
@@ -378,6 +403,7 @@ let
       runbooks = "Runbooks";
       deploy = "Deploy";
       games = "Games";
+      minecraft = "MC watch";
       menu = "Pages";
     };
     pages = {
@@ -401,12 +427,40 @@ let
         (goto "games" "Games")
         (goto "runbooks" "Runbooks")
         (goto "deploy" "Deploy")
+        {
+          # Minecraft security: green / amber / flashing red INTRUDER
+          action = {
+            type = "mc-threat";
+            goto = "minecraft";
+          };
+        }
         null
         null
         null
         null
         null
-        null
+        status
+      ];
+      # Minecraft watch: row 1 threat + who's online (faces), row 2 the five
+      # newest events (press one for the details), row 3 response.
+      minecraft = [
+        { action.type = "mc-threat"; } # press: Kibana Minecraft dashboard
+        (mcPlayer 0)
+        (mcPlayer 1)
+        (mcPlayer 2)
+        nav
+        (mcEvent 0)
+        (mcEvent 1)
+        (mcEvent 2)
+        (mcEvent 3)
+        (mcEvent 4)
+        (goto "games" "Games")
+        (mcPlayer 3)
+        {
+          # whitelist on + kick everyone unknown (behind an Allow)
+          action.type = "mc-lockdown";
+        }
+        (mcEvent 5)
         status
       ];
       obs = [
@@ -535,7 +589,13 @@ let
           # hacktop's nightly world backup, now (behind an Allow)
           action.type = "game-backup";
         }
-        null
+        {
+          # Minecraft security at a glance; press for the MC watch page
+          action = {
+            type = "mc-threat";
+            goto = "minecraft";
+          };
+        }
         null
         status
       ];

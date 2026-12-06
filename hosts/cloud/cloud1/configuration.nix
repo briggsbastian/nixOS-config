@@ -68,6 +68,11 @@
   # tunnel address specifically (hosts/lan/mgmt/modules/wg-cloud1.nix).
   alcove.siemLite.agent.enable = true;
   alcove.siemLite.lokiEndpoint = "http://10.100.0.3:3100/loki/api/v1/push";
+  # Logs go to Elastic through mgmt's tunnel end (mgmt relays :4319 to the
+  # Elastic VM; TLS is end to end). The kernel's mc-conn / mc-drop lines are
+  # the only record of who actually connects from the internet: hacktop only
+  # sees cloud1's masqueraded tunnel address.
+  alcove.siemLite.agent.elasticIp = "10.100.0.3";
 
   # --- Break-glass admin ----------------------------------------------------
   # Colmena deploys as the unprivileged `deploy` user (modules/deploy-user.nix).

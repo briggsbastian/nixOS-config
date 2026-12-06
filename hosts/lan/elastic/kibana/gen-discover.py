@@ -17,7 +17,7 @@ from lens import DV  # noqa: E402
 COLUMNS = ["attributes.host", "attributes.unit", "attributes.level", "body.text"]
 
 
-def search(id_, title, query, columns=COLUMNS):
+def search(id_, title, query, columns=COLUMNS, data_view=DV):
     return {
         "id": id_, "type": "search", "typeMigrationVersion": "10.5.0", "coreMigrationVersion": "8.8.0",
         "attributes": {
@@ -27,7 +27,7 @@ def search(id_, title, query, columns=COLUMNS):
                 "query": {"query": query, "language": "kuery"}, "filter": [],
                 "indexRefName": "kibanaSavedObjectMeta.searchSourceJSON.index"})},
         },
-        "references": [{"name": "kibanaSavedObjectMeta.searchSourceJSON.index", "type": "index-pattern", "id": DV}],
+        "references": [{"name": "kibanaSavedObjectMeta.searchSourceJSON.index", "type": "index-pattern", "id": data_view}],
     }
 
 
@@ -39,6 +39,10 @@ objects = [
     search("discover-suricata", "Suricata alerts", 'attributes.job : "suricata"',
            ["suricata.alert.signature", "src_host.name", "dest_host.name",
             "suricata.dest_port", "suricata.alert.severity"]),
+    # mc-watch's events (data view created by gen-minecraft.py)
+    search("discover-minecraft", "Minecraft events", "",
+           ["event.kind", "event.severity", "minecraft.player", "source.ip", "source.geo.country_name",
+            "source.as.organization_name", "message"], data_view="homelab-minecraft"),
 ]
 for o in objects:
     print(json.dumps(o))

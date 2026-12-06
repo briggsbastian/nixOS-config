@@ -315,6 +315,17 @@ in
                   summary: "Public Minecraft path down ({{ $labels.instance }})"
                   description: "TCP connect to {{ $labels.instance }} has failed for 10m - a link in Linode FW -> cloud1 DNAT -> tunnel -> hacktop server is broken."
 
+              # Someone is hammering the public Minecraft port hard enough for
+              # cloud1's per-IP limit (10 new conns/min) to drop them. That's a
+              # scanner or a flood, not a player. Counter from proxy-metrics.nix.
+              - alert: MinecraftProxyThrottling
+                expr: increase(minecraft_proxy_ratelimit_dropped_packets_total[5m]) > 0
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "cloud1 is rate-limiting connections to Minecraft"
+                  description: "{{ $value | humanize }} new connections to the public Minecraft port were dropped by cloud1's per-IP limit in the last 5m: a scanner or flood. The Minecraft dashboard in Kibana shows which IPs."
+
               # NAS is unmanaged (no SNMP/API) - all we get is "is NFS answering".
               - alert: NasDown
                 expr: probe_success{job="blackbox-nas"} == 0

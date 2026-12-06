@@ -580,6 +580,127 @@ class Agent:
                 self.push()
             await asyncio.sleep(e.get("interval", 30))
 
+    # ---------- Minecraft watch ----------
+
+    MC_COMMAND_RE = re.compile(r"(kick|ban) \w{1,16}( [\w ,.!-]{0,60})?|whitelist (on|off|reload|add \w{1,16})")
+
+    def mc_face(self, uuid_):
+        """Player face for desktop notifications (cached under ~/.cache)."""
+        if not uuid_ or not re.fullmatch(r"[0-9a-f-]{32,36}", uuid_):
+            return None
+        d = os.path.expanduser("~/.cache/deckd/heads")
+        path = os.path.join(d, uuid_ + ".png")
+        if not os.path.exists(path):
+            try:
+                os.makedirs(d, exist_ok=True)
+                req = urllib.request.Request(f"https://mc-heads.net/avatar/{uuid_}/128.png",
+                                             headers={"User-Agent": "deckd"})
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    data = r.read(300_000)
+                with open(path + ".tmp", "wb") as f:
+                    f.write(data)
+                os.replace(path + ".tmp", path)
+            except OSError as e:
+                log.info("player face %s: %s", uuid_, e)
+                return None
+        return path
+
+    def mc_desktop_notify(self, e):
+        kind = e["event"]["kind"]
+        mc = e.get("minecraft") or {}
+        critical = e["event"]["severity"] == "critical"
+        title = {"join": "joined", "leave": "left", "auth_fail": "login refused", "op": "OP granted",
+                 "scan": "port scan", "command": "ran a command"}.get(kind, kind)
+        icon = self.mc_face(mc.get("uuid")) or "minecraft"
+        argv = ["notify-send", "--app-name=Minecraft watch", f"--icon={icon}",
+                f"--urgency={'critical' if critical else 'normal'}",
+                f"{'INTRUDER: ' if critical else ''}{mc.get('player') or 'Minecraft'} {title}",
+                e.get("message", "")[:500]]
+        subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    async def mc_react(self, e):
+        """A new mc-watch event: a desktop popup for joins/leaves/refusals,
+        and for anything critical, the whole deck."""
+        kind, sev = e["event"]["kind"], e["event"]["severity"]
+        if kind == "probe":
+            return  # the dashboard and the 'knocks' count cover these
+        await asyncio.to_thread(self.mc_desktop_notify, e)
+        if sev == "critical" or kind in ("auth_fail", "scan"):
+            src = e.get("source") or {}
+            g = src.get("geo") or {}
+            where = ", ".join(x for x in (g.get("city_name"), g.get("country_name")) if x) or src.get("ip") or "?"
+            big = {"join": "INTRUDER", "op": "OP GRANTED", "auth_fail": "LOGIN REFUSED",
+                   "scan": "PORT SCAN"}.get(kind, kind.upper())
+            mc = self.cfg.get("minecraft", {})
+            # point first (switches to the MC watch page), then the message on top
+            for argv in (["deckctl", "point", mc.get("page", "minecraft"), "type=mc-threat"],
+                         ["deckctl", "say", "Minecraft", big,
+                          f"{e.get('message', '')}. From {where}. Press OK, then the red player key to "
+                          "kick + ban, or LOCK DOWN to turn the whitelist on."]):
+                subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if sev == "critical" and mc.get("alarmSound"):
+                subprocess.Popen(["pw-play", mc["alarmSound"]], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    async def watch_minecraft(self):
+        mc = self.cfg.get("minecraft")
+        if not mc:
+            return
+        seen = None  # event ids already shown; None = first poll (don't replay old ones)
+        while True:
+            try:
+                def get():
+                    with urllib.request.urlopen(mc["statusUrl"], timeout=8) as r:
+                        return json.load(r)
+                st = await asyncio.to_thread(get)
+            except (OSError, ValueError) as err:
+                st = {"ok": False, "error": f"unreachable: {err}"}
+            if st.get("ok"):
+                ids = [e["id"] for e in st.get("recent", [])]
+                if seen is not None:
+                    for e in reversed(st.get("recent", [])):
+                        if e["id"] not in seen:
+                            try:
+                                await self.mc_react(e)
+                            except Exception as ex:  # noqa: BLE001 - never kill the watcher
+                                log.warning("mc react: %s", ex)
+                seen = set(ids) | (seen or set())
+                if len(seen) > 500:
+                    seen = set(ids)
+            old = self.state.get("minecraft") or {}
+            if {k: v for k, v in old.items() if k != "checked"} != {k: v for k, v in st.items() if k != "checked"}:
+                if old.get("threat") != st.get("threat"):
+                    log.info("minecraft threat: %s %s", st.get("threat"), st.get("reasons") or st.get("error", ""))
+                self.state["minecraft"] = st
+                self.push()
+            await asyncio.sleep(mc.get("interval", 4))
+
+    async def mc_console(self, act):
+        """Console commands from an approved MC watch key (kick/ban/lockdown).
+        Only the shapes the gate builds are accepted."""
+        alias = act.get("alias", "")
+        if not re.fullmatch(r"[a-z0-9]+", alias):
+            raise RuntimeError(f"bad alias {alias!r}")
+        for cmd in act.get("commands", []):
+            if not self.MC_COMMAND_RE.fullmatch(cmd):
+                raise RuntimeError(f"refusing console command {cmd!r}")
+        for cmd in act["commands"]:
+            url = self.cfg["games"]["api"].rstrip("/") + f"/console/{alias}"
+            req = urllib.request.Request(url, method="POST", data=json.dumps({"command": cmd}).encode(),
+                                         headers={"Content-Type": "application/json", "X-Alcove-Action": "1"})
+            def send():
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        return r.status
+                except urllib.error.HTTPError as e:
+                    return e.code
+            code = await asyncio.to_thread(send)
+            log.info("mc console %s: %r -> HTTP %s", alias, cmd, code)
+            if code != 202:
+                raise RuntimeError(f"console {cmd!r}: HTTP {code}")
+
     async def silence(self, act):
         hours = act.get("hours", 24)
         now = time.time()
@@ -1135,6 +1256,8 @@ class Agent:
                 await self.game_post(act)
             elif t == "games-refresh":
                 self.games_kick.set()
+            elif t == "mc-console":
+                await self.mc_console(act)
             elif t == "notify":
                 subprocess.Popen(["notify-send", "--app-name=Stream Deck", act.get("title", ""),
                                   act.get("body", "")[:2000]], start_new_session=True,
@@ -1176,6 +1299,7 @@ async def main(path):
         asyncio.create_task(agent.watch_sink()),
         asyncio.create_task(agent.watch_health()),
         asyncio.create_task(agent.watch_elastic()),
+        asyncio.create_task(agent.watch_minecraft()),
         asyncio.create_task(agent.watch_games()),
     ]
     await stop.wait()
