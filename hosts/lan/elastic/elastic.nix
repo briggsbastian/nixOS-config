@@ -181,7 +181,15 @@ in
     enable = true;
     package = pkgs.opentelemetry-collector-contrib;
     settings = {
-      receivers.otlp.protocols.http.endpoint = "0.0.0.0:4318";
+      # OTLP/HTTP over TLS only (step-ca cert for elastic.mgmt.lan). The plain
+      # :4318 listener was closed 2026-12-06 once every agent had moved.
+      receivers."otlp/tls".protocols.http = {
+        endpoint = "0.0.0.0:4319";
+        tls = {
+          cert_file = "\${env:CREDENTIALS_DIRECTORY}/cert.pem";
+          key_file = "\${env:CREDENTIALS_DIRECTORY}/key.pem";
+        };
+      };
       processors.batch = { };
       exporters.elasticsearch = {
         endpoints = [ "http://127.0.0.1:9200" ];
@@ -189,16 +197,35 @@ in
         password = "\${env:ELASTIC_PASSWORD}";
       };
       service.pipelines.logs = {
-        receivers = [ "otlp" ];
+        receivers = [ "otlp/tls" ];
         processors = [ "batch" ];
         exporters = [ "elasticsearch" ];
       };
     };
   };
   systemd.services.opentelemetry-collector = {
-    after = [ "elastic-kibana-password.service" ];
-    wants = [ "elastic-kibana-password.service" ];
+    after = [
+      "elastic-kibana-password.service"
+      "acme-elastic.mgmt.lan.service"
+    ];
+    wants = [
+      "elastic-kibana-password.service"
+      "acme-elastic.mgmt.lan.service"
+    ];
     serviceConfig.EnvironmentFile = "${dir}/elastic.env";
+    # The collector runs as a DynamicUser, so it gets the cert as credentials.
+    serviceConfig.LoadCredential = [
+      "cert.pem:/var/lib/acme/elastic.mgmt.lan/fullchain.pem"
+      "key.pem:/var/lib/acme/elastic.mgmt.lan/key.pem"
+    ];
+  };
+
+  # TLS cert for the OTLP intake, from mgmt's step-ca (ACME defaults come from
+  # internal-ca.nix). HTTP-01 on :80; step-ca reaches this box by name through
+  # the /etc/hosts pin siem-lite puts on every agent (mgmt included).
+  security.acme.certs."elastic.mgmt.lan" = {
+    listenHTTP = ":80";
+    reloadServices = [ "opentelemetry-collector.service" ];
   };
 
   # Upsert every rule in kibana-rules.nix.
@@ -358,7 +385,8 @@ in
   networking.firewall.allowedTCPPorts = [
     9200
     5601
-    4318 # OTLP/HTTP from the fleet's Alloy
+    4319 # OTLP/HTTP over TLS from the fleet's Alloy
+    80 # ACME HTTP-01 for elastic.mgmt.lan
     9201 # am-bridge read-only status (Stream Deck "Elastic" key)
   ];
 }

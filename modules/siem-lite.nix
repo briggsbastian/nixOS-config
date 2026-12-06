@@ -81,9 +81,11 @@ let
     otelcol.exporter.otlphttp "shadow" {
       client {
         endpoint = "${cfg.agent.shadowOtlpEndpoint}"
+        ${lib.optionalString (lib.hasPrefix "http://" (toString cfg.agent.shadowOtlpEndpoint)) ''
         tls {
           insecure = true
         }
+        ''}
       }
     }
   '';
@@ -144,7 +146,9 @@ in
 
     agent.shadowOtlpEndpoint = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
-      default = "http://192.168.1.230:4318";
+      # TLS since 2026-12-06 (plain HTTP let Suricata see, and alert on, log
+      # contents; and logs crossed the LAN in clear text).
+      default = "https://elastic.mgmt.lan:4319";
       description = ''
         Also send the journal stream as OTLP/HTTP here (the Elastic VM's
         collector), for the Loki -> Elastic shadow period. null to turn off.
@@ -168,6 +172,33 @@ in
         extra loki.source.file component). Must forward_to
         [loki.write.default.receiver] like the built-in journal pipeline does.
       '';
+    };
+
+    agent.heartbeat = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Write a `siem-heartbeat` line to the journal every `interval`, so
+          "newest log per host" (the Elastic am-bridge /status, the deck's
+          Elastic key) means "the shipping path works" and not just "this
+          host happened to log something".
+
+          Without it an idle host reads as a broken shipper. On 2026-12-06
+          hacktop went amber at 46 min stale with Alloy, the collector and ES
+          all healthy: the box had simply written nothing since its 03:00
+          logrotate. The heartbeat travels the real path (journal -> Alloy ->
+          OTLP -> collector -> ES), so a fresh one proves all of it.
+
+          Keep `interval` well under deckd's elastic.staleAfter (900s), so
+          amber needs several missed beats, not one late timer.
+        '';
+      };
+      interval = lib.mkOption {
+        type = lib.types.str;
+        default = "5min";
+        description = "systemd time span between heartbeat lines.";
+      };
     };
 
     agent.dropInfoFrom = lib.mkOption {
@@ -258,6 +289,32 @@ in
 
       # needs the systemd-journal group to read the full journal
       systemd.services.alloy.serviceConfig.SupplementaryGroups = [ "systemd-journal" ];
+
+      # Resolve the Elastic intake without DNS (log shipping shouldn't stop
+      # when AdGuard does). On mgmt this also lets step-ca reach the box for
+      # its ACME check.
+      networking.hosts."192.168.1.230" = lib.mkIf (cfg.agent.shadowOtlpEndpoint != null) [ "elastic.mgmt.lan" ];
+    })
+
+    # Liveness line for the "newest log per host" check (see agent.heartbeat).
+    # Own unit name, so it is never caught by agent.dropInfoFrom.
+    (lib.mkIf (alloyNeeded && cfg.agent.heartbeat.enable) {
+      systemd.services.siem-heartbeat = {
+        description = "SIEM-lite heartbeat log line";
+        serviceConfig = {
+          Type = "oneshot";
+          DynamicUser = true;
+          ExecStart = "${pkgs.util-linux}/bin/logger -t siem-heartbeat -p user.info alive";
+        };
+      };
+      systemd.timers.siem-heartbeat = {
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnBootSec = "1min";
+          OnUnitActiveSec = cfg.agent.heartbeat.interval;
+          AccuracySec = "30s";
+        };
+      };
     })
 
     # Server role: Loki, Alertmanager, ntfy, Grafana datasource
