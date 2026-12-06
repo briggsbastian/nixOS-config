@@ -231,10 +231,13 @@ in
   alcove.siemLite.agent.extraConfig = ''
     loki.source.file "suricata" {
       targets    = [{ __path__ = "${eveLog}", job = "suricata", host = "mgmt" }]
-      forward_to = [loki.write.default.receiver${
-        lib.optionalString (
-          config.alcove.siemLite.agent.shadowOtlpEndpoint != null
-        ) ", loki.process.suricata_shadow.receiver"
+      forward_to = [${
+        lib.concatStringsSep ", " (
+          lib.optional config.alcove.siemLite.loki.enable "loki.write.default.receiver"
+          ++ lib.optional (
+            config.alcove.siemLite.agent.shadowOtlpEndpoint != null
+          ) "loki.process.suricata_shadow.receiver"
+        )
       }]
     }
   ''

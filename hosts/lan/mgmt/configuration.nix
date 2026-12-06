@@ -14,10 +14,10 @@
     # secrets/mgmt.yaml` to add that key when NetBox is actually being set up.
     ./modules/forgejo.nix
     ./modules/forgejo-runner.nix # CI, moved from hacktop 2026-12-05 (fenced: see the module)
-    ./modules/ntopng.nix
+    # ./modules/ntopng.nix  # retired 2026-12-05 (Elastic cleanup); data left on disk
     ./modules/harmonia.nix
     ./modules/netboot.nix
-    ./modules/snipe-it.nix
+    # ./modules/snipe-it.nix  # retired 2026-12-05 (Elastic cleanup); data left on disk
     ./modules/backup.nix
     ./modules/newspaper.nix
     ./modules/budget-tracker.nix

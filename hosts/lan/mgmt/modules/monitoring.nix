@@ -724,8 +724,10 @@ in
     };
   };
 
+  # Retired 2026-12-05: Prometheus blackbox probes + Alertmanager (and the
+  # deck's Health page) already cover uptime. /var/lib/uptime-kuma is kept.
   services.uptime-kuma = {
-    enable = true;
+    enable = false;
     settings = {
       HOST = "127.0.0.1";
       PORT = "3001";

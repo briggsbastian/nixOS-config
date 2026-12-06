@@ -1,7 +1,7 @@
 # Reverse proxy: one TLS entry point routing *.mgmt.lan hostnames to the
 # services, which all listen on localhost. Certs come from the private
 # step-ca via ACME and renew automatically (see step-ca.nix).
-# (Snipe-IT's vhost is declared by its own module in snipe-it.nix.)
+# (Snipe-IT, ntopng and Uptime Kuma were retired 2026-12-05.)
 { lib, ... }:
 
 let
@@ -30,9 +30,7 @@ in
       # home.mgmt.lan retired — landing page is the single pane of glass.
       # launchpad.mgmt.lan retired — orbit animation replaced by tile dashboard.
       "adguard.mgmt.lan" = proxy "http://127.0.0.1:3000" { };
-      "status.mgmt.lan" = proxy "http://127.0.0.1:3001" { };
       "grafana.mgmt.lan" = proxy "http://127.0.0.1:3002" { };
-      "ntop.mgmt.lan" = proxy "http://127.0.0.1:3003" { };
       "git.mgmt.lan" = proxy "http://127.0.0.1:3004" { };
       "news.mgmt.lan" = proxy "http://127.0.0.1:8377" { };
       "budget.mgmt.lan" = proxy "http://127.0.0.1:8378" { };

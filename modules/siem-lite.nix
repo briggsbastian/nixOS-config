@@ -31,8 +31,11 @@ let
   # direct, so an empty list is genuinely a no-op rather than an always-false
   # matcher sitting in the path.
   dropUnits = cfg.agent.dropInfoFrom;
-  journalSink =
-    if dropUnits == [ ] then "loki.write.default.receiver" else "loki.process.drop_noise.receiver";
+  # Loki retired 2026-12-05 (Elastic took over): with loki.enable = false the
+  # journal goes to the Elastic VM's collector only.
+  lokiOn = cfg.loki.enable;
+  baseSink = if lokiOn then "loki.write.default.receiver" else "otelcol.receiver.loki.shadow.receiver";
+  journalSink = if dropUnits == [ ] then baseSink else "loki.process.drop_noise.receiver";
   dropNoiseComponent = lib.optionalString (dropUnits != [ ]) ''
 
     // Selector is LogQL over the labels the relabel rules above have already
@@ -56,7 +59,7 @@ let
     // correctly. The wildcard can only over-match unit names that do not
     // exist, which is a smaller risk than a filter that silently does nothing.
     loki.process "drop_noise" {
-      forward_to = [loki.write.default.receiver]
+      forward_to = [${baseSink}]
 
       stage.match {
         selector = "{unit=~\"${lib.concatStringsSep "|" dropUnits}\", level=\"info\"}"
@@ -68,7 +71,7 @@ let
   # Phase 2 shadow mode (ai-docs/50-roadmap.md): the same journal stream also
   # goes to the Elastic VM as OTLP, unfiltered, so the two stacks can be
   # compared. Off when shadowOtlpEndpoint is null.
-  shadowSink = lib.optionalString (cfg.agent.shadowOtlpEndpoint != null) ", otelcol.receiver.loki.shadow.receiver";
+  shadowSink = lib.optionalString (lokiOn && cfg.agent.shadowOtlpEndpoint != null) ", otelcol.receiver.loki.shadow.receiver";
   shadowComponents = lib.optionalString (cfg.agent.shadowOtlpEndpoint != null) ''
     otelcol.receiver.loki "shadow" {
       output {
@@ -87,18 +90,20 @@ let
 
   # journal -> Loki. labels stay unit/host/level only (cardinality)
   alloyConfigText = ''
-    loki.write "default" {
-      endpoint {
-        url = "${pushEndpoint}"
+    ${lib.optionalString lokiOn ''
+      loki.write "default" {
+        endpoint {
+          url = "${pushEndpoint}"
+        }
       }
-    }
+    ''}
 
     ${cfg.agent.extraConfig}
 
     // only here to provide .rules to the journal source below; nothing flows
     // through this component. one attribute per line or it won't parse.
     loki.relabel "journal" {
-      forward_to = [loki.write.default.receiver]
+      forward_to = [${baseSink}]
       rule {
         source_labels = ["__journal__systemd_unit"]
         target_label  = "unit"
@@ -143,6 +148,16 @@ in
       description = ''
         Also send the journal stream as OTLP/HTTP here (the Elastic VM's
         collector), for the Loki -> Elastic shadow period. null to turn off.
+      '';
+    };
+    loki.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Run/ship to the central Loki. Retired 2026-12-05 in favour of the
+        Elastic VM (hosts/lan/elastic); when false, agents ship only to
+        agent.shadowOtlpEndpoint and the server runs no Loki (Alertmanager,
+        ntfy and Grafana for metrics stay).
       '';
     };
     agent.extraConfig = lib.mkOption {
@@ -250,7 +265,7 @@ in
 
       # Loki: storage + ruler. single-binary TSDB/v13, single tenant ("fake").
       services.loki = {
-        enable = true;
+        enable = lokiOn;
         configuration = {
           auth_enabled = false;
           server = {
@@ -466,7 +481,7 @@ in
 
       # add a Loki datasource to the existing Grafana (list merges, Prometheus
       # stays default). don't re-declare grafana itself.
-      services.grafana.provision.datasources.settings.datasources = [
+      services.grafana.provision.datasources.settings.datasources = lib.optionals lokiOn [
         {
           name = "Loki";
           type = "loki";
@@ -483,7 +498,7 @@ in
       };
 
       # dashboards from the repo, read-only in the UI
-      services.grafana.provision.dashboards.settings.providers = [
+      services.grafana.provision.dashboards.settings.providers = lib.optionals lokiOn [
         {
           name = "siem-lite";
           options.path = ./siem-dashboards;
@@ -521,12 +536,12 @@ in
 
       # open only the Loki push port, LAN-scoped. handle both fw backends.
       networking.firewall = lib.mkMerge [
-        (lib.mkIf config.networking.nftables.enable {
+        (lib.mkIf (lokiOn && config.networking.nftables.enable) {
           extraInputRules = ''
             ip saddr ${cfg.lanCidr} tcp dport ${toString lokiPort} accept
           '';
         })
-        (lib.mkIf (!config.networking.nftables.enable) {
+        (lib.mkIf (lokiOn && !config.networking.nftables.enable) {
           extraCommands = ''
             iptables -A nixos-fw -p tcp -s ${cfg.lanCidr} --dport ${toString lokiPort} -j nixos-fw-accept
           '';
