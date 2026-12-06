@@ -56,6 +56,14 @@ in
   (rule "unit-crash-looping" "SystemdUnitCrashLooping" "warning" "A unit is crash-looping" 15 5
     [ (term "attributes.unit" "init.scope") (phrase "body.text" "Failed with result") ]
     [ ])
+  # Pipeline test: fires only on a magic log line, which mgmt's
+  # "Fire test alert" runbook writes. Resolves by itself ~5 min later.
+  (rule "deck-alert-test" "DeckAlertTest" "warning" "Test alert from the Stream Deck" 5 0
+    # Pinned to mgmt, where the runbook writes it: the Elastic VM logs the rule
+    # definition (provisioning service, Kibana), magic string included, and the
+    # rule fired on its own config twice before this.
+    [ (term "attributes.host" "mgmt") (phrase "body.text" "DECK-ALERT-TEST") ]
+    [ ])
   (rule "suricata-alert" "SuricataAlert" "warning" "Suricata IDS alert" 5 0
     [ (term "attributes.job" "suricata") (phrase "body.text" "\"event_type\":\"alert\"") ]
     [ (phrase "body.text" "ET INFO") (phrase "body.text" "Generic Protocol Command Decode") ])

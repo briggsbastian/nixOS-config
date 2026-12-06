@@ -215,6 +215,11 @@ in
         'http://127.0.0.1:9200/logs-*/_search?size=1' \
         -d '{"sort":[{"@timestamp":"desc"}],"query":{"exists":{"field":"attributes.unit"}}}' \
         | jq -c '.hits.hits[0]._source | (.body |= (tostring | .[0:80]))'
+      echo "== who logs the deck test string (last 30 min, per host/unit)"
+      curl -fsS -u "elastic:$ELASTIC_PASSWORD" -H 'Content-Type: application/json' \
+        'http://127.0.0.1:9200/logs-*/_search?size=0' \
+        -d '{"query":{"bool":{"must":[{"match_phrase":{"body.text":"DECK-ALERT-TEST"}},{"range":{"@timestamp":{"gte":"now-30m"}}}]}},"aggs":{"h":{"terms":{"field":"attributes.host"},"aggs":{"u":{"terms":{"field":"attributes.unit"}}}}}}' \
+        | jq -c '.aggregations.h.buckets[] | {host: .key, units: [.u.buckets[] | {(.key): .doc_count}]}'
       curl -fsS -u "elastic:$ELASTIC_PASSWORD" 'http://127.0.0.1:9200/_cat/indices/*logs*?h=index,docs.count'
     '';
   };

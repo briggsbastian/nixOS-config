@@ -226,6 +226,7 @@ def main(argv):
             print("rebuild running (journalctl -u deckd-rebuild -f for output)", file=sys.stderr, flush=True)
             time.sleep(3)
             lost_since = None
+            started = time.monotonic()
             while True:
                 try:
                     st = call({"op": "rebuild-status"}, 5).get("rebuild")
@@ -236,6 +237,11 @@ def main(argv):
                     if time.monotonic() - lost_since > 120:
                         raise
                     time.sleep(2)
+                    continue
+                # A freshly restarted gate says "idle" until it has polled the
+                # unit, and a desktop rebuild restarts the gate: not final.
+                if st == "idle" and time.monotonic() - started < 120:
+                    time.sleep(3)
                     continue
                 if st != "running":
                     print(st)

@@ -103,6 +103,12 @@
           { alertname = "TlsProbeDown"; }
         ];
       };
+      fire-test-alert = {
+        label = "Fire test\nalert";
+        description = "Writes one DECK-ALERT-TEST line to mgmt's journal. Kibana's DeckAlertTest rule should fire within ~2 min and show up on the Health page (mgmt key + Inbox) and in ntfy, then clear by itself after ~5 min.";
+        command = "logger -t deck-alert-test 'DECK-ALERT-TEST fired from the Stream Deck'; echo written";
+        answers = [ ];
+      };
       tls-debug = {
         label = "TLS\ndebug";
         description = "Read-only: for kibana.mgmt.lan, show the cert files on disk, what nginx's loaded config points at, and what a local handshake actually returns.";
