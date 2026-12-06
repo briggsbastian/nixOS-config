@@ -216,10 +216,19 @@ in
         -d '{"match":{"indices":"homelab-hosts","match_field":"ip","enrich_fields":["name","role"]}}' || true
       e -X POST http://127.0.0.1:9200/_enrich/policy/homelab-hosts/_execute
       e -X PUT http://127.0.0.1:9200/_ingest/pipeline/homelab-logs -d @${enrichPipeline}
+      # Retention: roll over daily, delete each daily index 30 days after its
+      # rollover, so logs are kept ~30-31 days. (Elastic's built-in "logs"
+      # policy rolls over at 30d and never deletes.)
+      e -X PUT http://127.0.0.1:9200/_ilm/policy/homelab-logs-30d -d '{
+        "policy": {"phases": {
+          "hot":    {"actions": {"rollover": {"max_age": "1d", "max_primary_shard_size": "10gb"}}},
+          "delete": {"min_age": "30d", "actions": {"delete": {}}}
+        }}}'
       e -X PUT http://127.0.0.1:9200/_component_template/logs@custom \
-        -d '{"template":{"settings":{"index":{"number_of_replicas":0,"final_pipeline":"homelab-logs"}}}}'
+        -d '{"template":{"settings":{"index":{"number_of_replicas":0,"final_pipeline":"homelab-logs","lifecycle":{"name":"homelab-logs-30d"}}}}}'
       # The current backing indices only see template changes at rollover.
-      e -X PUT 'http://127.0.0.1:9200/logs-*/_settings' -d '{"index":{"final_pipeline":"homelab-logs"}}'
+      e -X PUT 'http://127.0.0.1:9200/logs-*/_settings' \
+        -d '{"index":{"final_pipeline":"homelab-logs","lifecycle":{"name":"homelab-logs-30d"}}}'
       e -X PUT 'http://127.0.0.1:9200/_all/_settings?expand_wildcards=all' \
         -d '{"index":{"number_of_replicas":0}}'
 
