@@ -1,0 +1,62 @@
+{
+  "exported_at": "2026-12-06T06:02:34+00:00",
+  "findings": [
+    {
+      "closed_at": null,
+      "first_seen": "2026-12-06T06:02:01+00:00",
+      "host": "hacktop",
+      "identity": "HostRebootPending",
+      "key": "alertmanager|HostRebootPending|node|hacktop",
+      "last_seen": "2026-12-06T06:02:01+00:00",
+      "score": 6.0,
+      "source": "alertmanager",
+      "state": "open",
+      "subject": "node",
+      "suppressed_by": null,
+      "title": "hacktop has a configuration activated but not booted"
+    },
+    {
+      "closed_at": null,
+      "first_seen": "2026-12-06T06:02:01+00:00",
+      "host": "media",
+      "identity": "HostRebootPending",
+      "key": "alertmanager|HostRebootPending|node|media",
+      "last_seen": "2026-12-06T06:02:01+00:00",
+      "score": 6.0,
+      "source": "alertmanager",
+      "state": "open",
+      "subject": "node",
+      "suppressed_by": null,
+      "title": "media has a configuration activated but not booted"
+    },
+    {
+      "closed_at": null,
+      "first_seen": "2026-12-06T06:02:01+00:00",
+      "host": "hacktop",
+      "identity": "NasBackupStoreFillingUp",
+      "key": "alertmanager|NasBackupStoreFillingUp|node|hacktop",
+      "last_seen": "2026-12-06T06:02:01+00:00",
+      "score": 6.0,
+      "source": "alertmanager",
+      "state": "open",
+      "subject": "node",
+      "suppressed_by": null,
+      "title": "The NAS share will be full within 30 days at the current rate"
+    },
+    {
+      "closed_at": null,
+      "first_seen": "2026-12-06T06:02:01+00:00",
+      "host": "hacktop",
+      "identity": "NasBackupStoreLow",
+      "key": "alertmanager|NasBackupStoreLow|node|hacktop",
+      "last_seen": "2026-12-06T06:02:01+00:00",
+      "score": 6.0,
+      "source": "alertmanager",
+      "state": "open",
+      "subject": "node",
+      "suppressed_by": null,
+      "title": "The NAS share holding the world backups is nearly full"
+    }
+  ],
+  "version": 1
+}
