@@ -16,6 +16,33 @@ let
   esHeap = "3g"; # half-ish of the VM's 8 GB, the rest for Kibana + page cache
   dir = "/var/lib/elastic";
   rules = import ./kibana-rules.nix { inherit lib; };
+  # IP -> name table for Suricata alerts, from the same host list Colmena and
+  # Prometheus use, plus the boxes that aren't NixOS hosts.
+  fleetHosts = import ../../../fleet-hosts.nix;
+  hostTable =
+    lib.mapAttrsToList (name: h: { inherit name; ip = h.ip; role = "fleet"; }) fleetHosts
+    ++ [
+      { name = "playground"; ip = "192.168.1.217"; role = "proxmox"; }
+      { name = "nas"; ip = "192.168.1.213"; role = "nas"; }
+      { name = "desktop"; ip = "192.168.1.107"; role = "workstation"; }
+      { name = "gateway"; ip = "192.168.1.1"; role = "router"; }
+    ];
+  hostsBulk = pkgs.writeText "homelab-hosts.ndjson" (
+    lib.concatMapStrings (h: ''
+      {"index":{"_index":"homelab-hosts","_id":"${h.ip}"}}
+      ${builtins.toJSON h}
+    '') hostTable
+  );
+  # Every log line passes through this (final_pipeline via logs@custom), so it
+  # bails out immediately for anything that isn't Suricata.
+  enrichPipeline = pkgs.writeText "homelab-logs.json" (builtins.toJSON {
+    description = "Suricata: parse eve.json, add host names for src/dest IP";
+    processors = [
+      { json = { field = "body.text"; target_field = "suricata"; "if" = "ctx.attributes?.job == 'suricata'"; ignore_failure = true; }; }
+      { enrich = { policy_name = "homelab-hosts"; field = "suricata.src_ip"; target_field = "src_host"; "if" = "ctx.suricata?.src_ip != null"; ignore_missing = true; }; }
+      { enrich = { policy_name = "homelab-hosts"; field = "suricata.dest_ip"; target_field = "dest_host"; "if" = "ctx.suricata?.dest_ip != null"; ignore_missing = true; }; }
+    ];
+  });
   rulesDir = pkgs.linkFarm "kibana-rules" (
     map (r: {
       name = "${r.id}.json";
@@ -178,8 +205,21 @@ in
       # Single node: no replica can ever be placed, which leaves every index
       # (and the cluster) yellow. Zero replicas, for new and existing indices.
       e() { curl -sS -u "elastic:$ELASTIC_PASSWORD" -H 'Content-Type: application/json' "$@"; echo; }
+      # Host table + enrich policy (re-executed each deploy so edits land),
+      # then the pipeline, then logs@custom ties it all in.
+      e -X PUT http://127.0.0.1:9200/homelab-hosts \
+        -d '{"mappings":{"properties":{"ip":{"type":"keyword"},"name":{"type":"keyword"},"role":{"type":"keyword"}}},"settings":{"number_of_replicas":0}}' || true
+      curl -fsS -u "elastic:$ELASTIC_PASSWORD" -H 'Content-Type: application/x-ndjson' \
+        -X POST 'http://127.0.0.1:9200/_bulk?refresh=true' --data-binary @${hostsBulk} \
+        | jq -c '{bulk_errors: .errors, items: (.items | length), first_error: ([.items[] | .index.error // empty][0])}'
+      e -X PUT http://127.0.0.1:9200/_enrich/policy/homelab-hosts \
+        -d '{"match":{"indices":"homelab-hosts","match_field":"ip","enrich_fields":["name","role"]}}' || true
+      e -X POST http://127.0.0.1:9200/_enrich/policy/homelab-hosts/_execute
+      e -X PUT http://127.0.0.1:9200/_ingest/pipeline/homelab-logs -d @${enrichPipeline}
       e -X PUT http://127.0.0.1:9200/_component_template/logs@custom \
-        -d '{"template":{"settings":{"index":{"number_of_replicas":0}}}}'
+        -d '{"template":{"settings":{"index":{"number_of_replicas":0,"final_pipeline":"homelab-logs"}}}}'
+      # The current backing indices only see template changes at rollover.
+      e -X PUT 'http://127.0.0.1:9200/logs-*/_settings' -d '{"index":{"final_pipeline":"homelab-logs"}}'
       e -X PUT 'http://127.0.0.1:9200/_all/_settings?expand_wildcards=all' \
         -d '{"index":{"number_of_replicas":0}}'
 

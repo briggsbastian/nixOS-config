@@ -9,9 +9,7 @@
     ./modules/adguard.nix
     ./modules/nginx.nix
     ./modules/monitoring.nix
-    # ./modules/netbox.nix  # deferred until the Incus VMs are up (needs
-    # secrets/mgmt.yaml's netbox_api_token_pepper set first); re-add + `sops
-    # secrets/mgmt.yaml` to add that key when NetBox is actually being set up.
+    # NetBox: moved to attic/netbox.nix 2026-12-06 (never enabled; fleet-hosts.nix is the IP list)
     ./modules/forgejo.nix
     ./modules/forgejo-runner.nix # CI, moved from hacktop 2026-12-05 (fenced: see the module)
     # ./modules/ntopng.nix  # retired 2026-12-05 (Elastic cleanup); data left on disk

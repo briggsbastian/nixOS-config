@@ -1,3 +1,9 @@
+# ATTIC (2026-12-06): imported by nothing. NetBox was never turned on (it
+# waited for Incus VMs that never came; playground became stock Proxmox). Not
+# needed at this size: fleet-hosts.nix is the IP source of truth (Colmena +
+# Prometheus use it), and Elastic gets host names from it directly
+# (hosts/lan/elastic, homelab-hosts). Kept for the reasoning in the comments.
+# /var/lib/netbox on mgmt is an unused leftover.
 # NetBox - IPAM / network documentation at https://netbox.mgmt.lan.
 # The module provisions postgres and a dedicated redis instance itself.
 # First admin: sudo -u netbox netbox-manage createsuperuser

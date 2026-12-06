@@ -246,9 +246,30 @@ in
   + lib.optionalString (config.alcove.siemLite.agent.shadowOtlpEndpoint != null) ''
     loki.process "suricata_shadow" {
       forward_to = [otelcol.receiver.loki.shadow.receiver]
+      // Parse event_type and drop everything that isn't an alert. An earlier
+      // line-filter version (`!~ "\"event_type\"..."`) dropped NOTHING and raised
+      // no error - 3.6M flow/dns lines went to Elastic in a day. This version
+      // was proven with a local Alloy run on sample lines before deploying.
+      stage.json {
+        expressions = { event_type = "event_type", signature = "alert.signature" }
+      }
+      stage.labels {
+        values = { event_type = "" }
+      }
       stage.match {
-        selector = "{job=\"suricata\"} !~ \"\\\"event_type\\\":\\\"alert\\\"\""
+        selector = "{event_type!=\"alert\"}"
         action   = "drop"
+      }
+      stage.label_drop {
+        values = ["event_type"]
+      }
+      // ET INFO is informational (the Kibana rule ignores it too), and one of
+      // them fed itself: "Http Client Body contains pwd= in cleartext" fired on
+      // the plain-HTTP OTLP shipping to Elastic, and the shipped alert carries
+      // "pwd=" in its own signature -> next alert. ~4k/min until this.
+      stage.drop {
+        source     = "signature"
+        expression = "^ET INFO "
       }
     }
   '';
