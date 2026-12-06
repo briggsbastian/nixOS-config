@@ -46,7 +46,7 @@ OBS_ACTIONS = {"obs-scene", "obs-record", "obs-stream", "obs-mute", "obs-request
 DISCORD_ACTIONS = {"discord-mute", "discord-deafen"}
 # Actions the session agent gets on BOTH edges (press and release).
 HOLD_ACTIONS = {"key-hold", "dictate"}
-HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack", "runbook", "deploy"}
+HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack", "runbook", "deploy", "elastic-health"}
 GAME_ACTIONS = {"game-server", "game-live", "game-backup"}
 GATE_ACTIONS = ({"page", "page-menu", "page-back", "rebuild", "claude-session", "claude-summary",
                  "claude-new", "claude-stop"} | HEALTH_ACTIONS | GAME_ACTIONS)
@@ -353,8 +353,41 @@ class Gate:
                 self.redraw()
             await asyncio.sleep(3)
 
+    def elastic_state(self):
+        """-> (level, short text, problems) from the bridge's /status."""
+        e = self.app.get("elastic")
+        if not self.agent or not e:
+            return "unknown", "?", ["deckd-session has no Elastic status yet"]
+        if not e.get("ok"):
+            return "red", "DOWN", [e.get("error", "status not ok")]
+        cfg = self.cfg.get("elastic", {})
+        probs = []
+        level = {"green": "green", "yellow": "amber", "red": "red"}.get(e.get("cluster"), "amber")
+        if e.get("cluster") != "green":
+            probs.append(f"cluster health is {e.get('cluster')}")
+        hosts = e.get("hosts", {})
+        for h in cfg.get("expectHosts", []):
+            age = (hosts.get(h) or {}).get("age_s")
+            if age is None:
+                probs.append(f"{h}: no logs in 24h")
+                level = "red"
+            elif age > cfg.get("redAfter", 3600):
+                probs.append(f"{h}: newest log {age // 60} min old")
+                level = "red"
+            elif age > cfg.get("staleAfter", 900):
+                probs.append(f"{h}: newest log {age // 60} min old")
+                level = "amber" if level == "green" else level
+        short = "OK" if level == "green" else (f"{len(probs)} issue" + ("s" if len(probs) > 1 else ""))
+        return level, short, probs
+
     def health_look(self, spec, act):
         t = act["type"]
+        if t == "elastic-health":
+            level, short, _ = self.elastic_state()
+            label = spec.get("label", "Elastic")
+            colors = {"green": ("#1e1e2e", "#a6e3a1"), "amber": ("#f9e2af", "#11111b"),
+                      "red": ("#f38ba8", "#11111b"), "unknown": ("#181825", "#585b70")}[level]
+            return colors[0], colors[1], f"{label}\n{short}", level == "unknown"
         if t == "deploy":
             return self.deploy_look(spec, act)
         if t == "runbook":
@@ -413,6 +446,21 @@ class Gate:
                     await self.ask_claude_about(alerts, act.get("scope", "this key"))
         elif t == "deploy":
             await self.run_deploy(act["host"])
+        elif t == "elastic-health":
+            level, _, probs = self.elastic_state()
+            if level == "green":
+                await self.send_agent({"action": {"type": "exec", "argv": ["xdg-open", act.get("url", "https://kibana.mgmt.lan")]}})
+            else:
+                e = self.app.get("elastic") or {}
+                prompt = ("The Stream Deck's Elastic key is " + level + ": " + "; ".join(probs) +
+                          f". Raw status from http://192.168.1.230:9201/status: {json.dumps(e)[:1500]}. "
+                          "Elastic VM: hosts/lan/elastic (ES + Kibana in podman, OTel collector on :4318 fed "
+                          "by every host's Alloy via siem-lite shadowOtlpEndpoint). Diagnose read-only first "
+                          "(journalctl -u alloy on the stale host, opentelemetry-collector and podman-* on "
+                          "elastic), then propose a fix. Don't deploy or change anything until I say so.")
+                sess = self.session_to_focus()
+                await self.send_agent({"action": {"type": "claude-new", "prompt": prompt,
+                                                  "where": (sess or {}).get("where") or {}}})
         elif t == "runbook":
             rb = next((r for r in self.runbooks() if (r["host"], r["name"]) == (act["host"], act["name"])), None)
             if rb and self.cfg.get("runbooks", {}).get("enabled"):

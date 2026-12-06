@@ -65,6 +65,9 @@
 #                                                     labels all fullmatch; press = new
 #                                                     Claude session asked to diagnose
 #                                                     them (or `page = "x"` to navigate)
+#   { type = "elastic-health"; }                     Elastic cluster + per-host log
+#                                                     freshness; press = Kibana or a
+#                                                     Claude diagnosis
 #   { type = "alert-inbox"; }  { type = "alert-ack"; hours = 24; }
 #                                                     newest alert / silence everything
 #                                                     firing, after an Allow on the deck
@@ -308,6 +311,20 @@ let
       hosts = deployHosts;
       resultDir = "/var/lib/deckd-deploy";
     };
+    # The Elastic VM's am-bridge serves a read-only summary (cluster health,
+    # newest log per host). A host whose newest log is old = a broken shipper.
+    elastic = {
+      statusUrl = "http://192.168.1.230:9201/status";
+      interval = 30;
+      expectHosts = [
+        "mgmt"
+        "media"
+        "hacktop"
+        "elastic"
+      ];
+      staleAfter = 900; # amber after 15 min without a log line
+      redAfter = 3600; # red after an hour
+    };
     runbooks = {
       enabled = runbookCatalog.deckdKey != null;
       keyFile = "/var/lib/deckd/runbook_ed25519";
@@ -480,7 +497,12 @@ let
             hours = 24;
           };
         }
-        (area "Other" { instance = "cloud1.*|play\\..*"; })
+        {
+          # Elastic health: green = cluster green + every host shipping;
+          # press = Kibana when green, a Claude diagnosis session when not.
+          label = "Elastic";
+          action.type = "elastic-health";
+        }
         (goto "runbooks" "Fix it")
         status
       ];
@@ -546,15 +568,10 @@ let
       # Ideas go here as they come up.
       misc = [
         {
-          label = "Kibana";
-          color = "#313244";
-          action = {
-            type = "exec";
-            argv = [
-              "xdg-open"
-              "http://192.168.1.230:5601"
-            ];
-          };
+          # Elastic health: green = cluster green + every host shipping;
+          # press = Kibana when green, a Claude diagnosis session when not.
+          label = "Elastic";
+          action.type = "elastic-health";
         }
         null
         null

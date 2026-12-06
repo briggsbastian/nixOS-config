@@ -560,6 +560,26 @@ class Agent:
                 pass
             self.health_kick.clear()
 
+    async def watch_elastic(self):
+        e = self.cfg.get("elastic")
+        if not e:
+            return
+        while True:
+            try:
+                def get():
+                    with urllib.request.urlopen(e["statusUrl"], timeout=8) as r:
+                        return json.load(r)
+                st = await asyncio.to_thread(get)
+            except (OSError, ValueError) as err:
+                st = {"ok": False, "error": f"unreachable: {err}"}
+            if self.state.get("elastic") != st:
+                old_ok = (self.state.get("elastic") or {}).get("ok")
+                self.state["elastic"] = st
+                if old_ok != st.get("ok"):
+                    log.info("elastic: %s", "ok" if st.get("ok") else st.get("error"))
+                self.push()
+            await asyncio.sleep(e.get("interval", 30))
+
     async def silence(self, act):
         hours = act.get("hours", 24)
         now = time.time()
@@ -1155,6 +1175,7 @@ async def main(path):
         asyncio.create_task(agent.discord.run()),
         asyncio.create_task(agent.watch_sink()),
         asyncio.create_task(agent.watch_health()),
+        asyncio.create_task(agent.watch_elastic()),
         asyncio.create_task(agent.watch_games()),
     ]
     await stop.wait()

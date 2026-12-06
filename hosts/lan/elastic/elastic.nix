@@ -175,6 +175,14 @@ in
         sleep 4
       done
 
+      # Single node: no replica can ever be placed, which leaves every index
+      # (and the cluster) yellow. Zero replicas, for new and existing indices.
+      e() { curl -sS -u "elastic:$ELASTIC_PASSWORD" -H 'Content-Type: application/json' "$@"; echo; }
+      e -X PUT http://127.0.0.1:9200/_component_template/logs@custom \
+        -d '{"template":{"settings":{"index":{"number_of_replicas":0}}}}'
+      e -X PUT 'http://127.0.0.1:9200/_all/_settings?expand_wildcards=all' \
+        -d '{"index":{"number_of_replicas":0}}'
+
       for f in ${rulesDir}/*.json; do
         id=$(basename "$f" .json)
         c=$(api -X POST "$k/api/alerting/rule/$id" -d @"$f")
@@ -188,7 +196,7 @@ in
 
   # Kibana alerts -> mgmt's Alertmanager (see am-bridge.py for why a bridge).
   systemd.services.kibana-am-bridge = {
-    description = "Forward active Kibana alerts to Alertmanager";
+    description = "Forward active Kibana alerts to Alertmanager; serve :9201/status";
     wantedBy = [ "multi-user.target" ];
     after = [ "podman-elasticsearch.service" ];
     environment.ROOT_CA = "${rootCa}";
@@ -228,5 +236,6 @@ in
     9200
     5601
     4318 # OTLP/HTTP from the fleet's Alloy
+    9201 # am-bridge read-only status (Stream Deck "Elastic" key)
   ];
 }
