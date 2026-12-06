@@ -12,6 +12,7 @@
 # through the same Alertmanager -> ntfy pipeline as SSHBruteForce/SudoFailure.
 {
   config,
+  lib,
   options,
   pkgs,
   ...
@@ -225,10 +226,27 @@ in
   # future change to that path also forces the restart it implies.
   systemd.services.alloy.restartTriggers = [ "tail-target:${eveLog}" ];
 
+  # host = "mgmt" so per-host alert rules (Loki and Kibana) can group by it.
+  # Also shipped to the Elastic VM during the shadow period (siem-lite).
   alcove.siemLite.agent.extraConfig = ''
     loki.source.file "suricata" {
-      targets    = [{ __path__ = "${eveLog}", job = "suricata" }]
-      forward_to = [loki.write.default.receiver]
+      targets    = [{ __path__ = "${eveLog}", job = "suricata", host = "mgmt" }]
+      forward_to = [loki.write.default.receiver${
+        lib.optionalString (
+          config.alcove.siemLite.agent.shadowOtlpEndpoint != null
+        ) ", loki.process.suricata_shadow.receiver"
+      }]
+    }
+  ''
+  # Elastic only gets the alerts: eve.json also carries every flow/DNS/TLS
+  # event, which overflowed the shadow pipe ("sending queue is full").
+  + lib.optionalString (config.alcove.siemLite.agent.shadowOtlpEndpoint != null) ''
+    loki.process "suricata_shadow" {
+      forward_to = [otelcol.receiver.loki.shadow.receiver]
+      stage.match {
+        selector = "{job=\"suricata\"} !~ \"\\\"event_type\\\":\\\"alert\\\"\""
+        action   = "drop"
+      }
     }
   '';
 

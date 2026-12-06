@@ -10,11 +10,19 @@
 # Ports (LAN only, firewall below): 9200 Elasticsearch, 5601 Kibana.
 # Bump: change `version`, check the release notes, deploy. Data in
 # /var/lib/elastic/data survives.
-{ pkgs, ... }:
+{ lib, pkgs, ... }:
 let
   version = "9.5.7";
   esHeap = "3g"; # half-ish of the VM's 8 GB, the rest for Kibana + page cache
   dir = "/var/lib/elastic";
+  rules = import ./kibana-rules.nix { inherit lib; };
+  rulesDir = pkgs.linkFarm "kibana-rules" (
+    map (r: {
+      name = "${r.id}.json";
+      path = pkgs.writeText "${r.id}.json" (builtins.toJSON r.body);
+    }) rules
+  );
+  rootCa = ../../../modules/certs/mgmt-root.crt;
 in
 {
   virtualisation.podman.enable = true;
@@ -144,6 +152,71 @@ in
     after = [ "elastic-kibana-password.service" ];
     wants = [ "elastic-kibana-password.service" ];
     serviceConfig.EnvironmentFile = "${dir}/elastic.env";
+  };
+
+  # Upsert every rule in kibana-rules.nix.
+  systemd.services.elastic-kibana-rules = {
+    description = "Provision Kibana alert rules";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "podman-kibana.service" ];
+    requires = [ "podman-kibana.service" ];
+    restartTriggers = [ rulesDir ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    path = [ pkgs.curl pkgs.jq pkgs.coreutils ];
+    script = ''
+      . ${dir}/elastic.env
+      k=http://127.0.0.1:5601
+      api() { curl -sS -u "elastic:$ELASTIC_PASSWORD" -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -o /tmp/r -w '%{http_code}' "$@"; }
+      for _ in $(seq 90); do
+        [ "$(api $k/api/status)" = 200 ] && jq -e '.status.overall.level == "available"' /tmp/r >/dev/null && break
+        sleep 4
+      done
+
+      for f in ${rulesDir}/*.json; do
+        id=$(basename "$f" .json)
+        c=$(api -X POST "$k/api/alerting/rule/$id" -d @"$f")
+        if [ "$c" = 409 ]; then
+          c=$(api -X PUT "$k/api/alerting/rule/$id" -d "$(jq '{name, tags, schedule, params, actions}' "$f")")
+        fi
+        echo "rule $id: HTTP $c"; [ "''${c#2}" != "$c" ] || { cat /tmp/r; echo; }
+      done
+    '';
+  };
+
+  # Kibana alerts -> mgmt's Alertmanager (see am-bridge.py for why a bridge).
+  systemd.services.kibana-am-bridge = {
+    description = "Forward active Kibana alerts to Alertmanager";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "podman-elasticsearch.service" ];
+    environment.ROOT_CA = "${rootCa}";
+    serviceConfig = {
+      ExecStart = "${pkgs.python3}/bin/python3 -I ${./am-bridge.py}";
+      EnvironmentFile = "${dir}/elastic.env";
+      Restart = "always";
+      RestartSec = 10;
+      DynamicUser = true;
+    };
+  };
+
+  # Prints one recent log document (fields only) to the journal, so the field
+  # names the collector produces can be read without the password.
+  systemd.services.elastic-sample-doc = {
+    description = "Print a sample shipped log document (field names)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "opentelemetry-collector.service" ];
+    serviceConfig.Type = "oneshot";
+    path = [ pkgs.curl pkgs.jq ];
+    script = ''
+      . ${dir}/elastic.env
+      curl -fsS -u "elastic:$ELASTIC_PASSWORD" -H 'Content-Type: application/json' \
+        'http://127.0.0.1:9200/logs-*/_search?size=1' \
+        -d '{"sort":[{"@timestamp":"desc"}],"query":{"exists":{"field":"attributes.unit"}}}' \
+        | jq -c '.hits.hits[0]._source | (.body |= (tostring | .[0:80]))'
+      curl -fsS -u "elastic:$ELASTIC_PASSWORD" 'http://127.0.0.1:9200/_cat/indices/*logs*?h=index,docs.count'
+    '';
   };
 
   networking.firewall.allowedTCPPorts = [
