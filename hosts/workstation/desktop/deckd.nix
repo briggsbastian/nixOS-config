@@ -573,7 +573,17 @@ let
           label = "Elastic";
           action.type = "elastic-health";
         }
-        null
+        {
+          label = "Fleet";
+          color = "#313244";
+          action = {
+            type = "exec";
+            argv = [
+              "xdg-open"
+              "https://kibana.mgmt.lan/app/dashboards#/view/fleet-overview"
+            ];
+          };
+        }
         null
         null
         nav
