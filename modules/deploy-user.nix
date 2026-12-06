@@ -28,6 +28,10 @@ _:
     extraGroups = [ "systemd-journal" ];
     openssh.authorizedKeys.keys = [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOdyXoksJm43MuCM6ZSKowV5N3tP94bMcjcyONvb3fzL briggs@nixos"
+      # The desktop's deckd system user (Stream Deck "Deploy" page): only used
+      # by deckd-deploy@<host>.service after an Allow on the deck. Private key
+      # in /var/lib/deckd/deploy_ed25519, unreadable to the desktop session.
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3qruedRZ7epSZrxEvCH0jt62wPxjJ147KUXbA9zsz8 deckd-deploy@desktop"
     ];
   };
 

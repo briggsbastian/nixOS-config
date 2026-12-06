@@ -13,6 +13,7 @@
     # secrets/mgmt.yaml's netbox_api_token_pepper set first); re-add + `sops
     # secrets/mgmt.yaml` to add that key when NetBox is actually being set up.
     ./modules/forgejo.nix
+    ./modules/forgejo-runner.nix # CI, moved from hacktop 2026-12-05 (fenced: see the module)
     ./modules/ntopng.nix
     ./modules/harmonia.nix
     ./modules/netboot.nix

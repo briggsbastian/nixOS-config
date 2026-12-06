@@ -65,6 +65,26 @@ let
     }
   '';
 
+  # Phase 2 shadow mode (ai-docs/50-roadmap.md): the same journal stream also
+  # goes to the Elastic VM as OTLP, unfiltered, so the two stacks can be
+  # compared. Off when shadowOtlpEndpoint is null.
+  shadowSink = lib.optionalString (cfg.agent.shadowOtlpEndpoint != null) ", otelcol.receiver.loki.shadow.receiver";
+  shadowComponents = lib.optionalString (cfg.agent.shadowOtlpEndpoint != null) ''
+    otelcol.receiver.loki "shadow" {
+      output {
+        logs = [otelcol.exporter.otlphttp.shadow.input]
+      }
+    }
+    otelcol.exporter.otlphttp "shadow" {
+      client {
+        endpoint = "${cfg.agent.shadowOtlpEndpoint}"
+        tls {
+          insecure = true
+        }
+      }
+    }
+  '';
+
   # journal -> Loki. labels stay unit/host/level only (cardinality)
   alloyConfigText = ''
     loki.write "default" {
@@ -96,12 +116,13 @@ let
     loki.source.journal "system" {
       // __journal_* fields are only visible to relabel_rules here; a downstream
       // loki.relabel component never sees them (the source strips them first).
-      forward_to    = [${journalSink}]
+      forward_to    = [${journalSink}${shadowSink}]
       relabel_rules = loki.relabel.journal.rules
       labels        = { job = "systemd-journal" }
       max_age       = "12h"
     }
     ${dropNoiseComponent}
+    ${shadowComponents}
   '';
 
   # points the grafana cli at the server's real db for the password reset below
@@ -116,6 +137,14 @@ in
 
     agent.enable = lib.mkEnableOption "the SIEM-lite log shipper (Alloy: systemd journal -> central Loki)";
 
+    agent.shadowOtlpEndpoint = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "http://192.168.1.230:4318";
+      description = ''
+        Also send the journal stream as OTLP/HTTP here (the Elastic VM's
+        collector), for the Loki -> Elastic shadow period. null to turn off.
+      '';
+    };
     agent.extraConfig = lib.mkOption {
       type = lib.types.lines;
       default = "";

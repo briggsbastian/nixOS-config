@@ -105,6 +105,7 @@ class Gate:
         self.held = {}  # key index -> hold action currently down
         self.runbook_results = {}  # (host, name) -> {"state": running|ok|failed, ...}
         self.deploys = {}  # host -> idle|running|ok|failed
+        self.blink = None  # {"page", "match", "until"}: Claude pointing at a key
         self.deploy_started = {}
         self.font_path = cfg["font"]
         self.mono_path = cfg["monoFont"]
@@ -889,6 +890,8 @@ class Gate:
             buttons[base + cols // 2] = ("#313244", "#cdd6f4", "Ask in\nterminal")
         if a.kind == "runbook":
             buttons[base + cols // 2] = ("#313244", "#cdd6f4", "Ask\nClaude")
+        if a.kind == "message":  # Claude talking: just an OK
+            buttons = {base + cols // 2: ("#a6e3a1", "#11111b", "OK")}
         if count:
             buttons[base + cols - 2] = ("#11111b", "#cdd6f4", count)
         for i in range(base, base + cols):
@@ -912,6 +915,8 @@ class Gate:
                     spec = keys[idx] if idx < len(keys) else None
                     if spec:
                         bg, fg, label, _ = self.look(spec)
+                        if self.blink_on(spec):  # flash: swap colours
+                            bg, fg = "#f5e0dc", "#11111b"
                         img = self.key_image(bg, fg, label, idx in self.pressed,
                                              spec.get("icon"), self.bar_for(spec))
                         self.deck.set_key_image(idx, img)
@@ -937,6 +942,8 @@ class Gate:
             return
         keys = self.cfg["pages"][self.page]
         spec = keys[idx] if idx < len(keys) else None
+        if down and spec and self.blink_matches(spec):
+            self.blink = None
         self.redraw()
         if not spec:
             return
@@ -962,6 +969,10 @@ class Gate:
         a = self.approvals[0]
         if a.kind == "questions":
             self.question_press(a, idx)
+            return
+        if a.kind == "message":
+            if idx == base + cols // 2:
+                self.resolve(a, "ok")
             return
         decision = {
             base: "allow",
@@ -1111,10 +1122,28 @@ class Gate:
                 self.redraw()
             await asyncio.sleep(2 if state == "running" else 4)
 
+    def blink_matches(self, spec):
+        b = self.blink
+        if not b or self.page != b["page"]:
+            return False
+        act = spec.get("action") or {}
+        return all(act.get(k) == v for k, v in b["match"].items())
+
+    def blink_on(self, spec):
+        return self.blink_matches(spec) and int(time.monotonic() * 2) % 2 == 0
+
     async def animate(self):
         """Redraw only the summary keys, ~8 fps, while something is working."""
         while True:
             await asyncio.sleep(0.12)
+            if self.blink and time.monotonic() > self.blink["until"]:
+                self.blink = None
+                self.redraw()
+            if self.blink and self.deck and not self.approvals:
+                phase = int(time.monotonic() * 2) % 2
+                if phase != getattr(self, "_blink_phase", None):
+                    self._blink_phase = phase
+                    self.redraw()
             if not self.deck or self.approvals or self.claude_summary() != "working":
                 continue
             self.tick += 1
@@ -1241,6 +1270,23 @@ class Gate:
             return {"decision": d, "answers": a.answers}
         if op == "rebuild":
             return {"decision": await self.request_rebuild(req.get("source", "request"))}
+        if op == "say":
+            gone = asyncio.ensure_future(reader.read(1))
+            a = Approval("message", req.get("title", "Claude"), req.get("detail", ""),
+                         "claude", summary=req.get("summary", ""))
+            try:
+                d = await self.ask(a, req.get("timeout", 600), gone)
+            finally:
+                gone.cancel()
+            return {"decision": d}
+        if op == "point":
+            page = req["page"]
+            if page not in self.cfg["pages"]:
+                raise KeyError(f"no page {page}")
+            self.blink = {"page": page, "match": req.get("match", {}),
+                          "until": time.monotonic() + req.get("seconds", 180)}
+            self.goto(page)
+            return {"pointing": page}
         if op == "deploy":
             # Same as pressing the host's key on the Deploy page: shows the
             # approval; only an Allow starts deckd-deploy@<host>.

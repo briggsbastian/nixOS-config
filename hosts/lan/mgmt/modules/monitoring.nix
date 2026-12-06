@@ -117,7 +117,16 @@ in
         ++ lib.mapAttrsToList (name: h: {
           targets = [ "${h.scrapeIp or h.ip}:9100" ];
           labels.instance = name;
-        }) scrapedHosts;
+        }) scrapedHosts
+        # playground is stock Proxmox (not in the flake, so not in fleet-hosts),
+        # repurposed 2026-12-05 as spare compute. node_exporter is the Debian
+        # package on the host.
+        ++ [
+          {
+            targets = [ "192.168.1.217:9100" ];
+            labels.instance = "playground";
+          }
+        ];
       }
 
       # TLS cert expiry: have blackbox probe each internal HTTPS vhost. The
@@ -175,26 +184,9 @@ in
       # Name+port match the _minecraft._tcp SRV record players use (Prometheus
       # doesn't resolve SRV, so the port is repeated here - keep in sync with
       # cloud1's proxy.nix).
-      {
-        job_name = "blackbox-minecraft";
-        metrics_path = "/probe";
-        params.module = [ "tcp_connect" ];
-        static_configs = [ { targets = [ "play.briggsbastian.com:24799" ]; } ];
-        relabel_configs = [
-          {
-            source_labels = [ "__address__" ];
-            target_label = "__param_target";
-          }
-          {
-            source_labels = [ "__param_target" ];
-            target_label = "instance";
-          }
-          {
-            target_label = "__address__";
-            replacement = "127.0.0.1:${toString blackboxPort}";
-          }
-        ];
-      }
+      # blackbox-minecraft (play.briggsbastian.com:24799) removed 2026-12-05: the
+      # public path went with cloud1 (destroyed 2026-11-02) and only produced a
+      # permanently firing MinecraftPathDown. Bring it back with a new public path.
     ];
 
     # Send fired metric alerts to the Alertmanager siem-lite.nix already runs on

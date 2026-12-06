@@ -4,6 +4,8 @@
                               (exit 0 ok, 1 failed, 3 denied/timed out)
   deckctl rebuild-status      idle | running | ok | failed
   deckctl deploy HOST         ask to deploy a server; on Allow, follow it to the end
+  deckctl say TITLE [BIG TEXT] [DETAIL]   message on the deck, waits for OK
+  deckctl point PAGE k=v...   jump to PAGE and flash the key whose action matches
   deckctl approve TITLE [DETAIL]
                               exit 0 allow, 1 deny, 3 timeout/terminal
   deckctl status STATE [LABEL]   show a Claude status key (working/waiting/idle/gone)
@@ -178,6 +180,18 @@ def main(argv):
                       "detail": args[1] if len(args) > 1 else ""})
             print(r.get("decision"))
             return {"allow": 0, "deny": 1}.get(r.get("decision"), 3)
+        if cmd == "say":
+            # A message on the deck: big text, an OK key. Blocks until OK.
+            r = call({"op": "say", "title": args[0], "summary": args[1] if len(args) > 1 else "",
+                      "detail": args[2] if len(args) > 2 else ""})
+            print(r.get("decision"))
+            return 0 if r.get("decision") == "ok" else 3
+        if cmd == "point":
+            # Jump to PAGE and flash the key whose action matches k=v pairs,
+            # e.g.  deckctl point runbooks type=runbook name=fix-placeholder-certs
+            match = dict(a.split("=", 1) for a in args[1:])
+            print(call({"op": "point", "page": args[0], "match": match}, 5))
+            return 0
         if cmd == "deploy":
             host = args[0]
             print(f"waiting for a press on the Stream Deck (deploy {host}) ...", file=sys.stderr, flush=True)

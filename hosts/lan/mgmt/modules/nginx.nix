@@ -37,6 +37,8 @@ in
       "news.mgmt.lan" = proxy "http://127.0.0.1:8377" { };
       "budget.mgmt.lan" = proxy "http://127.0.0.1:8378" { };
       "kapowarr.mgmt.lan" = proxy "http://192.168.1.189:5656" { };
+      # Kibana on the Elastic VM (playground VM 400, hosts/lan/elastic).
+      "kibana.mgmt.lan" = proxy "http://192.168.1.230:5601" { };
       "cache.mgmt.lan" = proxy "http://127.0.0.1:5000" {
         # binary cache pubkey for client configs
         locations."= /pubkey".alias = "/var/lib/mgmt-public/harmonia.pub";

@@ -14,7 +14,6 @@
 {
   imports = [
     ./hardware-configuration.nix
-    ./forgejo-runner.nix
     ./minecraft.nix
     ./atm10aero.nix
     ./minecraft-active.nix

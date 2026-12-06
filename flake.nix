@@ -205,6 +205,7 @@
         ./modules/internal-ca.nix
         ./modules/siem-lite.nix
         ./modules/audit.nix # inert unless the host sets alcove.audit.enable
+        ./modules/runbooks.nix # Stream Deck runbooks; inert without a deckd key
         sops-nix.nixosModules.sops
         inputs.disko.nixosModules.disko # inert unless the host sets disko.devices (only cloud1 does)
         ./hosts/${meta.zone}/${name}/configuration.nix
@@ -236,6 +237,15 @@
             "server"
             "lan"
             "media"
+          ];
+        };
+        elastic = {
+          zone = "lan";
+          targetHost = fleetHosts.elastic.ip;
+          tags = [
+            "server"
+            "lan"
+            "elastic"
           ];
         };
         cloud1 = {
@@ -279,6 +289,7 @@
         sops-nix.nixosModules.sops # mgmt needs sops (Grafana admin password)
         ./modules/siem-lite.nix # mgmt is the central Loki/Grafana/Alertmanager server
         ./modules/audit.nix # inert unless the host sets alcove.audit.enable
+        ./modules/runbooks.nix # Stream Deck runbooks; inert without a deckd key
         ./hosts/lan/mgmt/configuration.nix
       ];
       mkMgmtSystem = nixpkgs-mgmt.lib.nixosSystem {

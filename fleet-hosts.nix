@@ -42,9 +42,15 @@
     ip = "192.168.1.189";
     scrape = true;
   };
+  # Elasticsearch + Kibana VM on playground (added 2026-12-05). Static IP:
+  # reserve it in UniFi.
+  elastic = {
+    ip = "192.168.1.230";
+    scrape = true;
+  };
   cloud1 = {
-    # recreated 2026-07-02 (terraform apply); IP changes on every recreate
-    ip = "172.234.232.185";
+    # recreated 2026-12-05 (terraform apply); IP changes on every recreate.
+    ip = "172.238.33.98";
     scrape = true;
     # Project 4C: node_exporter is reachable only over the wg-mc tunnel
     # (mgmt's tunnel address), never the public `ip` above - :9100 stays
