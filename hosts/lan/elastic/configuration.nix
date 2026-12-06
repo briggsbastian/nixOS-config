@@ -31,10 +31,11 @@
   };
   zramSwap.enable = true;
 
-  # Like media: no `briggs` account yet. A sops file needs this host's SSH host
-  # key, which only exists after the install; add it then (secrets/elastic.yaml
-  # + a .sops.yaml rule) and drop this line. Deploys use the `deploy` user.
-  alcove.fleetUsers.enable = false;
+  # The pinned-UID `briggs` admin (modules/users.nix). Its password hash is
+  # in secrets/elastic.yaml, decrypted with this box's SSH host key. Like
+  # hacktop it's the "." placeholder for now: key login works, sudo doesn't
+  # (root stays with the deploy user).
+  alcove.fleetUsers.passwordSopsFile = ../../../secrets/elastic.yaml;
 
   # Ship this box's journal to mgmt's Loki like the rest of the fleet (so the
   # thing replacing Loki is itself watched by the old stack during shadow mode).

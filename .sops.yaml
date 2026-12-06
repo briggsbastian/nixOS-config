@@ -15,8 +15,10 @@ keys:
   - &host_hacktop age18nmznhp790z2236vdc0mqvv9tgpjydhj3weevtmunl4zp7twuygqdac66e
   - &host_media   age1a2mja5xrrn62nckuu8d5yjwxuyhmxmr7v0w438ye33neyj4xrcmsz9rwlt
   - &host_mgmt    age18eq2h82ta0rjyfzhd9d02c6lqun2qtwkqa5mwva76kdeqzlscajqaepyeu
-  # derived from the 2026-07-02 nixos-anywhere install's host key; re-key on re-image
-  - &host_cloud1  age1ckp25txejnsn8jaf2s03q8nsxkymmf8qd557h449euza6ez5sggqjk3qlq
+  # derived from the 2026-12-05 nixos-anywhere install's host key; re-key on re-image
+  - &host_cloud1  age1hyfa5yu57xcmqyru7rxmc4sdy3y0r62rq47tsn948n24ju6h4gasky34em
+  # elastic VM (playground VM 400), from its nixos-anywhere host key (2026-12-05); re-key on re-image
+  - &host_elastic age19va5w5yush5ge48evccdhsxm2any0ylrqlzdswz2h2y6mn8jaaasyxc2px
 
 creation_rules:
   # Per-host secrets: decryptable by you + that one host.
@@ -40,6 +42,11 @@ creation_rules:
       - age:
           - *admin
           - *host_cloud1
+  - path_regex: secrets/elastic\.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *host_elastic
 
   # Fallback: anything else under secrets/ is shared by you + all hosts.
   - path_regex: secrets/[^/]+\.yaml$
