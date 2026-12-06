@@ -584,7 +584,17 @@ let
             ];
           };
         }
-        null
+        {
+          label = "Security";
+          color = "#313244";
+          action = {
+            type = "exec";
+            argv = [
+              "xdg-open"
+              "https://kibana.mgmt.lan/app/dashboards#/view/security"
+            ];
+          };
+        }
         null
         nav
         null
