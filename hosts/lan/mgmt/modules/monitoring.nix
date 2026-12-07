@@ -410,7 +410,7 @@ in
                   severity: warning
                 annotations:
                   summary: "{{ $labels.instance }} is not running main"
-                  description: "{{ $labels.instance }} was built from revision {{ $labels.revision }}, which is not the current main. Either it is behind, or it was deployed from an uncommitted tree."
+                  description: "{{ $labels.instance }} was built from revision {{ $labels.revision }}, which is behind main (desktop/docs-only commits do not count). Either it is behind, or it was deployed from an uncommitted tree."
 
               # Activated but not rebooted: the running kernel and initrd are
               # from the previous configuration, so any kernel fix in the new
@@ -771,12 +771,21 @@ in
     ];
     script = ''
       set -euo pipefail
-      rev=$(git --git-dir=${fleetRepoGitDir} rev-parse refs/heads/main)
+      export GIT_DIR=${fleetRepoGitDir}
+      main=$(git rev-parse refs/heads/main)
+      # Commits that can't change a server's closure (desktop, docs, CI) don't
+      # make every server "behind": a server built from the last commit that
+      # touched anything else, or from any commit after it, is current. The
+      # servers import nothing under hosts/workstation (checked 2026-12-07).
+      base=$(git log -1 --format=%H "$main" -- ':(top,exclude)hosts/workstation' \
+        ':(top,exclude,glob)**/*.md' ':(top,exclude)ai-docs' ':(top,exclude)tests' \
+        ':(top,exclude).forgejo' ':(top,exclude).gitignore')
       tmp=$(mktemp "${textfileDir}/.fleet_expected_revision.XXXXXX")
       {
-        echo '# HELP fleet_expected_revision_info Revision of main in the config repo - what every host should be running.'
+        echo '# HELP fleet_expected_revision_info Revisions a server may run and still be current: main, back to its last server-relevant commit.'
         echo '# TYPE fleet_expected_revision_info gauge'
-        echo "fleet_expected_revision_info{revision=\"$rev\"} 1"
+        { echo "$base"; git rev-list --ancestry-path "$base..$main"; } | sort -u |
+          while read -r rev; do echo "fleet_expected_revision_info{revision=\"$rev\"} 1"; done
       } > "$tmp"
       chmod 0644 "$tmp"
       mv "$tmp" "${textfileDir}/fleet_expected_revision.prom"
