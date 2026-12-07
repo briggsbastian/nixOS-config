@@ -27,6 +27,7 @@ import asyncio
 import calendar
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -35,6 +36,7 @@ import struct
 import sys
 import textwrap
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -48,17 +50,46 @@ OBS_ACTIONS = {"obs-scene", "obs-record", "obs-stream", "obs-mute", "obs-request
 DISCORD_ACTIONS = {"discord-mute", "discord-deafen"}
 # Actions the session agent gets on BOTH edges (press and release).
 HOLD_ACTIONS = {"key-hold", "dictate"}
-HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack", "runbook", "deploy", "elastic-health"}
+HEALTH_ACTIONS = {"alert-key", "alert-inbox", "alert-ack", "runbook", "elastic-health"}
+# NixOS per host: Deploy page keys, and the "nixos" page for the picked host.
+NIX_ACTIONS = {"deploy", "nix-host", "nix-info", "nix-op", "nix-rollback", "nix-gen", "nix-older"}
 GAME_ACTIONS = {"game-server", "game-live", "game-backup"}
 # Minecraft watch: mc-watch on the Elastic VM (who's on, from where, probes).
 MC_ACTIONS = {"mc-threat", "mc-player", "mc-event", "mc-lockdown"}
 HEADS_DIR = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/deckd"), "heads")
 GATE_ACTIONS = ({"page", "page-menu", "page-back", "rebuild", "claude-session", "claude-summary",
-                 "claude-new", "claude-stop"} | HEALTH_ACTIONS | GAME_ACTIONS | MC_ACTIONS)
+                 "claude-new", "claude-stop"} | HEALTH_ACTIONS | NIX_ACTIONS | GAME_ACTIONS | MC_ACTIONS)
+
+# ---- Colour language (Catppuccin Mocha): the same meaning on every page ----
+#   GREEN    OK / healthy / done / up
+#   MAUVE    something is happening right now: pulses, with a sliding bar
+#            (builds, deploys, runbooks, backups, servers starting/stopping);
+#            FLASHING mauve = a machine is going down / rebooting
+#   BLUE     Claude is working
+#   YELLOW   needs you: an approval, Claude waiting (pulses), a warning
+#   PEACH    heads-up, not urgent: reboot pending, an old/test generation
+#   RED      failed / critical (flashes when critical); red TEXT = a
+#            destructive action at rest (Reboot)
+#   TEAL     text: navigation, a key that only changes page
+#   SKY      text: look-only, changes nothing (Diff, Info)
+#   grey     idle action; dim = offline / nothing there
+CRUST, MANTLE, BASE, SURFACE0, SURFACE1, OVERLAY0 = "#11111b", "#181825", "#1e1e2e", "#313244", "#45475a", "#6c7086"
+TEXT, DIMTEXT = "#cdd6f4", "#585b70"
+GREEN, MAUVE, BLUE, YELLOW, PEACH, RED = "#a6e3a1", "#cba6f7", "#89b4fa", "#f9e2af", "#fab387", "#f38ba8"
+TEAL, SKY, LAVENDER, MAROON, ROSEWATER = "#94e2d5", "#89dceb", "#b4befe", "#eba0ac", "#f5e0dc"
+
+
+def blend(c, toward, f):
+    """c moved a fraction f of the way to `toward` (both #rrggbb)."""
+    a = [int(c[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(toward[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * f):02x}" for x, y in zip(a, b))
+
 
 CLAUDE_COLORS = {
     "working": ("#89b4fa", "#11111b"),
     "waiting": ("#f9e2af", "#11111b"),
+    "terminal": ("#f9e2af", "#11111b"),  # a prompt only the terminal can answer now
     "idle": ("#313244", "#cdd6f4"),
 }
 # Bottom-right "what is Claude doing" key: worst state across sessions wins.
@@ -70,7 +101,7 @@ SUMMARY_LOOK = {
 }
 REBUILD_LOOK = {
     "idle": ("Rebuild", None),
-    "running": ("Rebuild\nrunning", ("#f9e2af", "#11111b")),
+    "running": ("Rebuild\nrunning", (MAUVE, CRUST)),
     "ok": ("Rebuild\nOK", ("#a6e3a1", "#11111b")),
     "failed": ("Rebuild\nFAILED", ("#f38ba8", "#11111b")),
 }
@@ -112,6 +143,11 @@ class Gate:
         self.deploys = {}  # host -> idle|running|ok|failed
         self.blink = None  # {"page", "match", "until"}: Claude pointing at a key
         self.deploy_started = {}
+        self.deploy_op = {}  # host -> last op (switch, test, boot, diff, reboot, gen<N>)
+        self.gens = {}  # host -> generations, current/booted, reachable (fetch_gens)
+        self.nix_host = cfg.get("nixos", {}).get("localHost", "desktop")  # the nixos page's host
+        self.gen_offset = 0  # "Older" paging on the nixos page
+        self.rebooting = {}  # host -> {"since", "booted"}: rebooted from the deck, not back yet
         self.font_path = cfg["font"]
         self.mono_path = cfg["monoFont"]
         self.allow_uids = set(cfg.get("allowUids", [0]))
@@ -150,16 +186,23 @@ class Gate:
                 return "#181825", "#45475a", "Claude\n-", False
             s = sessions[slot]
             bg, fg = CLAUDE_COLORS.get(s["state"], CLAUDE_COLORS["idle"])
-            return bg, fg, f"{s['label'][:9]}\n{s['state']}", False
+            state = {"terminal": "answer in\nterminal", "waiting": "needs you"}.get(s["state"], s["state"])
+            return bg, fg, f"{s['label'][:9]}\n{state}", False
         if t == "claude-summary":
             state = self.claude_summary()
             bg, fg, label = SUMMARY_LOOK[state]
             return bg, fg, label, False
         if t == "page-menu":
             title = self.cfg.get("pageTitles", {}).get(self.page, self.page)
-            return bg, fg, f"{title}\n\u2630", False
+            return bg, TEAL, f"{title}\n\u2630", False
+        if t in ("page", "page-back") and "textColor" not in spec:
+            fg = TEAL
+        if t == "exec" and (act.get("argv") or [""])[0] == "xdg-open" and "textColor" not in spec:
+            fg = SKY  # opens a dashboard: look-only
         if t in HEALTH_ACTIONS:
             return self.health_look(spec, act)
+        if t in NIX_ACTIONS:
+            return self.nix_look(spec, act)
         if t in GAME_ACTIONS:
             return self.game_look(spec, act)
         if t in MC_ACTIONS:
@@ -184,7 +227,7 @@ class Gate:
             if st == "recording":
                 return "#f38ba8", "#11111b", "Listening", False
             if st == "transcribing":
-                return "#f9e2af", "#11111b", "Writing", False
+                return MAUVE, CRUST, "Writing", False
         if t == "claude-screenshot" and self.app.get("screenshot") == "capturing":
             region = act.get("mode", "region") == "region"
             return "#f9e2af", "#11111b", "Drag a\nregion" if region else "Snap", False
@@ -246,7 +289,7 @@ class Gate:
             return "#181825", "#585b70", label, True
         res = self.runbook_results.get(key)
         if res and res["state"] == "running":
-            return "#f9e2af", "#11111b", label + "\n...", False
+            return MAUVE, CRUST, label + "\n...", False
         if res and res["state"] == "failed":
             return "#f38ba8", "#11111b", label + "\nFAILED", False
         if res and res["state"] == "ok":
@@ -297,67 +340,389 @@ class Gate:
             "body": text[-1500:] or "(no output)"}})
         self.redraw()
 
-    # ---------------- fleet deploys ----------------
+    # ---------------- NixOS: deploy, test, boot, diff, generations ----------------
+    #
+    # Deploy page = one key per host (its current generation and state); press
+    # one -> the "nixos" page for that host: Deploy / Test / Boot / Diff /
+    # Rollback / Reboot and its newest generations as keys (press = switch to
+    # it). Every op that changes a host goes through an Allow, then starts
+    # deckd-deploy@<host>-<op> (servers, as deckd over the deploy key) or
+    # deckd-local@<op> (this desktop, as root). See deckd.nix.
 
-    def deploy_look(self, spec, act):
-        st = self.deploys.get(act["host"], "idle")
-        label = spec.get("label", act["host"])
-        look = {"running": ("#f9e2af", "#11111b", label + "\n..."),
-                "ok": ("#1e1e2e", "#a6e3a1", label + "\nOK"),
-                "failed": ("#f38ba8", "#11111b", label + "\nFAILED")}
-        return look.get(st, ("#313244", "#cdd6f4", label)) + (False,)
+    NIX_OPS = ("switch", "test", "boot", "diff", "reboot")
+    GENS_SCRIPT = r'''cd /nix/var/nix/profiles || exit 1
+echo "profile $(readlink system)"
+echo "current $(readlink -f /run/current-system)"
+echo "booted $(readlink -f /run/booted-system)"
+echo "kcur $(readlink -f /run/current-system/kernel)"
+echo "kboot $(readlink -f /run/booted-system/kernel)"
+echo "uptime $(cut -d. -f1 /proc/uptime)"
+for l in system-*-link; do echo "gen $l $(stat -c %Y $l) $(readlink -f $l) $(cat $l/nixos-version 2>/dev/null)"; done'''
 
-    async def run_deploy(self, host):
-        if self.deploys.get(host) == "running" or host not in self.cfg.get("deploy", {}).get("hosts", []):
+    def ncfg(self):
+        return self.cfg.get("nixos", {})
+
+    @staticmethod
+    def _since(t):
+        s = max(0, time.time() - t)
+        if s < 3600:
+            return f"{int(s // 60)}m"
+        if s < 48 * 3600:
+            return f"{int(s // 3600)}h"
+        return f"{int(s // 86400)}d"
+
+    async def fetch_gens(self, host):
+        n = self.ncfg()
+        if host == n.get("localHost", "desktop"):
+            argv = ["/bin/sh", "-c", self.GENS_SCRIPT]
+        else:
+            argv = ["ssh", "-i", n["keyFile"], "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                    "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={n['knownHosts']}",
+                    f"deploy@{n['ips'][host]}", self.GENS_SCRIPT]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            out, err = await asyncio.wait_for(proc.communicate(), 20)
+            if proc.returncode:
+                raise OSError(err.decode(errors="replace").strip()[-200:] or f"exit {proc.returncode}")
+        except (OSError, asyncio.TimeoutError) as e:
+            old = self.gens.get(host) or {}
+            self.gens[host] = dict(old, ok=False, err=str(e) or "timeout", t=time.time())
+            log.info("generations of %s: %s", host, e)
             return
-        extra = " World backup first." if host == "hacktop" else ""
-        ap = Approval("generic", f"Deploy {host}?",
-                      f"Builds /etc/nixos as it is now (uncommitted changes included) for {host}, "
-                      f"copies it, dry-activates, then switches.{extra} "
-                      "Output: journalctl -u deckd-deploy@" + host,
-                      "deck key", summary=f"Switch {host} to the current config")
-        if await self.ask(ap, timeout=120) != "allow":
+        info = {"ok": True, "t": time.time(), "list": []}
+        paths = {}
+        for line in out.decode(errors="replace").splitlines():
+            k, _, v = line.partition(" ")
+            if k == "gen":
+                parts = v.split()
+                m = re.fullmatch(r"system-(\d+)-link", parts[0]) if parts else None
+                if not m or len(parts) < 3:
+                    continue
+                g = {"n": int(m.group(1)), "t": int(parts[1]), "path": parts[2],
+                     "version": parts[3] if len(parts) > 3 else ""}
+                info["list"].append(g)
+                paths[g["path"]] = g["n"]
+            elif k == "profile":
+                m = re.fullmatch(r"system-(\d+)-link", v.strip())
+                info["profile"] = int(m.group(1)) if m else None
+            else:
+                info[k] = v.strip()
+        info["list"].sort(key=lambda g: -g["n"])
+        info["cur"] = paths.get(info.get("current"))  # None = a `test` activation
+        info["boot"] = paths.get(info.get("booted"))
+        info["reboot"] = bool(info.get("kcur")) and info.get("kcur") != info.get("kboot")
+        self.gens[host] = info
+        self.redraw()
+
+    def gen(self, host, n):
+        return next((g for g in (self.gens.get(host) or {}).get("list", []) if g["n"] == n), None)
+
+    def rollback_target(self, host):
+        """(gen, why): the generation Rollback would switch to."""
+        info = self.gens.get(host) or {}
+        if not info.get("list"):
+            return None, None
+        if info.get("cur") is None:
+            g = self.gen(host, info.get("profile"))
+            return g, "undo the test activation"
+        older = [g for g in info["list"] if g["n"] < info["cur"]]
+        return (older[0], "the generation before this one") if older else (None, None)
+
+    def host_state(self, host):
+        """-> (bg, fg, second line) summarising a host for the Deploy page / info key."""
+        st = self.deploys.get(host, "idle")
+        op = self.deploy_op.get(host, "")
+        info = self.gens.get(host) or {}
+        if host in self.rebooting:
+            return MAUVE, CRUST, "rebooting"
+        if st == "running":
+            return MAUVE, CRUST, f"{op}..."
+        if st == "failed":
+            return "#f38ba8", "#11111b", f"{op} FAILED"
+        if not info.get("ok"):
+            return "#181825", "#585b70", "?" if not info else "unreach"
+        if info.get("cur") is None:
+            return "#fab387", "#11111b", "TEST"
+        latest = info["list"][0]["n"] if info["list"] else None
+        cur = f"#{info['cur']}"
+        if info["cur"] != latest:
+            return "#fab387", "#11111b", f"{cur} (old)"
+        if info.get("reboot"):
+            return "#1e1e2e", "#fab387", f"{cur} reboot"
+        return "#1e1e2e", "#a6e3a1", f"{cur} {self._since(self.gen(host, info['cur'])['t'])}"
+
+    def nix_look(self, spec, act):
+        t = act["type"]
+        host = act.get("host") or self.nix_host
+        busy = self.deploys.get(host) == "running" or host in self.rebooting
+        info = self.gens.get(host) or {}
+        dim = ("#181825", "#45475a")
+        if t in ("nix-host", "deploy"):
+            bg, fg, line = self.host_state(host)
+            return bg, fg, f"{spec.get('label', host)}\n{line}", False
+        if t == "nix-info":
+            bg, fg, line = self.host_state(host)
+            ver = ""
+            g = self.gen(host, info.get("cur"))
+            if g and g["version"]:
+                ver = "\n" + ".".join(g["version"].split(".")[:2])
+            return bg, fg, f"{host}\n{line}{ver}", False
+        if t == "nix-op":
+            op = act["op"]
+            label = spec.get("label", op.capitalize())
+            if host in self.rebooting:
+                return ((MAUVE, CRUST, "Reboot-\ning") if op == "reboot" else (dim[0], dim[1], label)) + (False,)
+            if busy:
+                if self.deploy_op.get(host) == op:
+                    return MAUVE, CRUST, f"{label}\n...", False
+                return dim[0], dim[1], label, False
+            if op == "reboot" and info.get("reboot"):
+                return "#fab387", "#11111b", f"{label}\nneeded", False
+            if op == "reboot":
+                return SURFACE0, RED, label, False
+            if op == "diff":
+                return SURFACE0, SKY, label, False
+            return SURFACE0, TEXT, label, False
+        if t == "nix-rollback":
+            g, _ = self.rollback_target(host)
+            if busy or not g:
+                return dim[0], dim[1], "Roll\nback", False
+            return "#313244", "#fab387", f"Roll\nback\n→ #{g['n']}", False
+        if t == "nix-gen":
+            lst = info.get("list", [])
+            i = self.gen_offset + act.get("slot", 0)
+            if i >= len(lst):
+                return dim[0], dim[1], "", False
+            g = lst[i]
+            tags = []
+            if g["n"] == info.get("cur"):
+                tags.append("now")
+            if g["n"] == info.get("boot") and g["n"] != info.get("cur"):
+                tags.append("booted")
+            if g["n"] == info.get("profile") and g["n"] != info.get("cur"):
+                tags.append("default")
+            text = f"#{g['n']}\n{self._since(g['t'])} ago" + (f"\n{' '.join(tags)}" if tags else "")
+            if g["n"] == info.get("cur"):
+                return "#a6e3a1", "#11111b", text, False
+            return ("#181825" if busy else "#313244"), "#cdd6f4", text, False
+        if t == "nix-older":
+            n = len(info.get("list", []))
+            pages = max(1, -(-n // 4))
+            return "#313244", "#cdd6f4", f"Older\n{self.gen_offset // 4 + 1}/{pages}", False
+        return dim[0], dim[1], "?", False
+
+    def nix_unit(self, host, op):
+        if host == self.ncfg().get("localHost", "desktop"):
+            return f"deckd-local@{op}.service"
+        return f"deckd-deploy@{host}-{op}.service"
+
+    def nix_approval(self, host, op):
+        """(title, detail, summary) for the Allow screen, or None if no Allow is needed."""
+        info = self.gens.get(host) or {}
+        cur = f"#{info['cur']}" if info.get("cur") else "a test build"
+        local = host == self.ncfg().get("localHost", "desktop")
+        unit = self.nix_unit(host, op).removesuffix(".service")
+        out = f" Output: journalctl -u {unit}"
+        game = " Minecraft world backup first." if host == "hacktop" else ""
+        built = f"Builds /etc/nixos as it is now (uncommitted changes included) for {host}"
+        if op == "diff":
+            return None
+        if op == "switch":
+            return (f"Deploy {host}?", f"{built}, dry-activates, then switches and makes it the boot "
+                    f"default. Now on {cur}.{game}{out}", f"Switch {host} to the current config")
+        if op == "test":
+            return (f"Test on {host}?", f"{built} and activates it WITHOUT touching the boot default: "
+                    f"a reboot (or Rollback) goes back to {cur}.{game}{out}",
+                    f"Try the current config on {host}, reboot undoes it")
+        if op == "boot":
+            return (f"Boot config on {host}?", f"{built} and makes it the boot default. Nothing changes "
+                    f"until {host} reboots.{out}", f"Use the current config on {host}'s next boot")
+        if op == "reboot":
+            why = {"mgmt": " The house's DNS and CA are down until it's back.",
+                   "hacktop": " Kicks everyone off the game server."}.get(host, "")
+            if local:
+                why = " That's THIS desktop: the deck, every Claude session, everything."
+            return (f"Reboot {host}?", f"Reboots {host} now.{why}{game}",
+                    f"Reboot {host}" + (" (kernel changed)" if info.get("reboot") else ""))
+        if op.startswith("gen"):
+            g = self.gen(host, int(op[3:]))
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(g["t"])) if g else "?"
+            return (f"{host}: switch to #{op[3:]}?",
+                    f"Switches {host} from {cur} to generation #{op[3:]} (built {when}, "
+                    f"{g['version'] if g else '?'}) and makes it the boot default.{game}{out}",
+                    f"{host}: {cur} → #{op[3:]}")
+        return None
+
+    async def run_nix(self, host, op):
+        n = self.ncfg()
+        if host not in n.get("hosts", []) or self.deploys.get(host) == "running" or host in self.rebooting:
             return
+        if op == "rollback":
+            g, _ = self.rollback_target(host)
+            if not g:
+                return
+            op = f"gen{g['n']}"
+        if not (op in self.NIX_OPS or re.fullmatch(r"gen\d+", op)):
+            log.warning("unknown nix op %r", op)
+            return
+        if op.startswith("gen") and not self.gen(host, int(op[3:])):
+            return
+        ap = self.nix_approval(host, op)
+        if ap:
+            title, detail, summary = ap
+            if await self.ask(Approval("generic", title, detail, "deck key", summary=summary),
+                              timeout=120) != "allow":
+                return
+        unit = self.nix_unit(host, op)
         proc = await asyncio.create_subprocess_exec(
-            "systemctl", "start", "--no-block", f"deckd-deploy@{host}.service",
+            "systemctl", "start", "--no-block", unit,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         _, err = await proc.communicate()
+        self.deploy_op[host] = op
         if proc.returncode:
-            log.error("deploy %s: %s", host, err.decode().strip())
+            log.error("%s: %s", unit, err.decode().strip())
             self.deploys[host] = "failed"
         else:
-            log.info("deploy %s started (approved on the deck)", host)
+            log.info("%s started (approved on the deck)", unit)
             self.deploys[host] = "running"
             self.deploy_started[host] = time.monotonic()
         self.redraw()
 
-    async def watch_deploys(self):
-        d = self.cfg.get("deploy", {})
-        while d.get("hosts"):
+    async def run_nix_action(self, act):
+        t = act["type"]
+        host = act.get("host") or self.nix_host
+        if t == "deploy":
+            await self.run_nix(host, "switch")
+        elif t == "nix-host":
+            self.nix_host, self.gen_offset = host, 0
+            self.goto(act.get("page", "nixos"))
+            await self.fetch_gens(host)
+        elif t == "nix-info":
+            await self.fetch_gens(host)
+            info = self.gens.get(host) or {}
+            if not info.get("ok"):
+                body = f"Can't reach {host}: {info.get('err', '?')}"
+            else:
+                lines = [f"now #{info.get('cur') or 'test build'}, booted #{info.get('boot') or '?'}, "
+                         f"boot default #{info.get('profile')}"
+                         + (" - reboot pending (kernel changed)" if info.get("reboot") else "")]
+                for g in info["list"][:12]:
+                    lines.append(f"#{g['n']}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(g['t']))}  "
+                                 f"{g['version']}")
+                body = "\n".join(lines)
+            await self.send_agent({"action": {"type": "notify", "title": f"{host}: NixOS generations",
+                                              "body": body}})
+        elif t == "nix-op":
+            await self.run_nix(host, act["op"])
+        elif t == "nix-rollback":
+            await self.run_nix(host, "rollback")
+        elif t == "nix-gen":
+            lst = (self.gens.get(host) or {}).get("list", [])
+            i = self.gen_offset + act.get("slot", 0)
+            if i < len(lst) and lst[i]["n"] != (self.gens.get(host) or {}).get("cur"):
+                await self.run_nix(host, f"gen{lst[i]['n']}")
+        elif t == "nix-older":
+            n = len((self.gens.get(host) or {}).get("list", []))
+            self.gen_offset = self.gen_offset + 4 if self.gen_offset + 4 < n else 0
+            self.redraw()
+
+    async def wait_back(self, host):
+        """After a deck reboot: flash until the host answers with an uptime
+        younger than the reboot, then say so."""
+        since = self.rebooting[host]["since"]
+        try:
+            while time.time() - since < 900:
+                await asyncio.sleep(5)
+                await self.fetch_gens(host)
+                info = self.gens.get(host) or {}
+                up = int(info.get("uptime") or 10 ** 9) if info.get("ok") else None
+                if up is not None and up < time.time() - since:
+                    took = int(time.time() - since - up)
+                    await self.send_agent({"action": {"type": "notify", "title": f"{host} is back",
+                                                      "body": f"Down for about {took} s, booted #{info.get('boot')}."}})
+                    return
+            await self.send_agent({"action": {"type": "notify", "title": f"{host}: no answer after a reboot",
+                                              "body": "15 minutes and it still isn't answering SSH."}})
+            self.deploys[host] = "failed"
+        finally:
+            self.rebooting.pop(host, None)
+            self.redraw()
+
+    async def nix_finished(self, host, st):
+        op = self.deploy_op.get(host, "")
+        if op == "reboot" and st == "ok" and host != self.ncfg().get("localHost", "desktop"):
+            self.rebooting[host] = {"since": time.time() - 3}
+            self.redraw()
+            self.loop.create_task(self.wait_back(host))
+            return
+        await self.fetch_gens(host)
+        unit = self.nix_unit(host, op or "switch").removesuffix(".service")
+        if op == "diff" and st == "ok":
+            try:
+                with open(f"{self.ncfg()['resultDir']}/{host}.diff") as f:
+                    body = f.read().strip()
+            except OSError:
+                body = "(no diff file)"
+            await self.send_agent({"action": {"type": "notify", "title": f"{host}: what a deploy would change",
+                                              "body": body[-1800:] or "nothing"}})
+        elif st == "failed":
+            await self.send_agent({"action": {"type": "notify", "title": f"{host}: {op} FAILED",
+                                              "body": f"journalctl -u {unit}"}})
+
+    async def watch_nix(self):
+        n = self.ncfg()
+        hosts = n.get("hosts", [])
+        local = n.get("localHost", "desktop")
+        last_fetch = 0.0
+        while hosts:
+            proc = await asyncio.create_subprocess_exec(
+                "systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager",
+                "deckd-deploy@*", "deckd-local@*",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await proc.communicate()
+            running = {}
+            for line in out.decode().splitlines():
+                parts = line.split()
+                if len(parts) < 3 or parts[2] not in ("activating", "active", "deactivating"):
+                    continue
+                m = re.fullmatch(r"deckd-(deploy|local)@(.+)\.service", parts[0])
+                if not m:
+                    continue
+                inst = m.group(2)
+                if m.group(1) == "local":
+                    running[local] = inst
+                else:
+                    h, _, op = inst.partition("-")
+                    running[h] = op or "switch"
             changed = False
-            for host in d["hosts"]:
-                proc = await asyncio.create_subprocess_exec(
-                    "systemctl", "show", "-p", "ActiveState", "--value", f"deckd-deploy@{host}.service",
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-                out, _ = await proc.communicate()
-                active = out.decode().strip()
-                if active in ("activating", "active", "deactivating"):
+            for host in hosts:
+                if host in running:
                     st = "running"
+                    self.deploy_op[host] = running[host]
                 elif self.deploys.get(host) == "running" and \
                         time.monotonic() - self.deploy_started.get(host, 0) < 5:
                     st = "running"  # started a moment ago, not visible yet
                 else:
                     try:
-                        with open(f"{d['resultDir']}/{host}.result") as f:
+                        with open(f"{n['resultDir']}/{host}.result") as f:
                             res = f.read().split()
                         st = "ok" if len(res) > 1 and res[1] == "success" else "failed"
+                        if len(res) > 3:
+                            self.deploy_op.setdefault(host, res[3])
                     except OSError:
                         st = "idle"
                 if self.deploys.get(host) != st:
-                    if self.deploys.get(host) == "running":
-                        log.info("deploy %s -> %s", host, st)
+                    was = self.deploys.get(host)
                     self.deploys[host] = st
                     changed = True
+                    if was == "running":
+                        log.info("%s %s -> %s", host, self.deploy_op.get(host), st)
+                        self.loop.create_task(self.nix_finished(host, st))
+            if time.monotonic() - last_fetch > n.get("interval", 120):
+                last_fetch = time.monotonic()
+                for host in hosts:
+                    self.loop.create_task(self.fetch_gens(host))
             if changed:
                 self.redraw()
             await asyncio.sleep(3)
@@ -397,8 +762,6 @@ class Gate:
             colors = {"green": ("#1e1e2e", "#a6e3a1"), "amber": ("#f9e2af", "#11111b"),
                       "red": ("#f38ba8", "#11111b"), "unknown": ("#181825", "#585b70")}[level]
             return colors[0], colors[1], f"{label}\n{short}", level == "unknown"
-        if t == "deploy":
-            return self.deploy_look(spec, act)
         if t == "runbook":
             return self.runbook_look(spec, act)
         health = self.app.get("health") or {}
@@ -453,8 +816,6 @@ class Gate:
                     await self.offer_runbook(fixes[0], alerts, act.get("scope", "this key"))
                 else:
                     await self.ask_claude_about(alerts, act.get("scope", "this key"))
-        elif t == "deploy":
-            await self.run_deploy(act["host"])
         elif t == "elastic-health":
             level, _, probs = self.elastic_state()
             if level == "green":
@@ -546,6 +907,89 @@ class Gate:
         except Exception as e:  # noqa: BLE001 - a missing face is cosmetic
             log.warning("player head %s: %s", uuid_, e)
 
+    MC_MEANING = {
+        "probe": "Pinged the server without logging in: someone's Multiplayer list checking it.",
+        "join": "Logged in and is playing.",
+        "leave": "Left the server.",
+        "auth_fail": "Login refused (fake account, banned, or whitelist). Repeats = trying to get in.",
+        "scan": "Many connections fast from one address: a port scanner or server crawler.",
+        "op": "Someone was made a server operator (full admin).",
+        "command": "A command run on the server.",
+    }
+
+    async def mc_event_card(self, e, m):
+        """A press on an MC event key: an info card on the deck (what it means,
+        where from, whose address, how often), then OK / Kibana / Ask Claude."""
+        kind = e.get("event", {}).get("kind", "?")
+        mc, src = e.get("minecraft") or {}, e.get("source") or {}
+        geo, net = src.get("geo") or {}, src.get("as") or {}
+        ip = src.get("ip")
+        try:
+            ts = calendar.timegm(time.strptime(e["@timestamp"][:19], "%Y-%m-%dT%H:%M:%S"))
+            when = f"{time.strftime('%a %H:%M', time.localtime(ts))} ({self._ago(time.time() - ts)} ago)"
+        except (ValueError, KeyError):
+            when = e.get("@timestamp", "?")
+        word = self.MC_EVENT_LOOK.get(kind, (None, None, kind))[2]
+        color = self.MC_EVENT_LOOK.get(kind, (None, YELLOW, None))[1]
+        if color in (CRUST, None):
+            color = self.MC_EVENT_LOOK.get(kind, (YELLOW,))[0]
+        who = re.search(r"an address (.+?) has used", e.get("message", ""))
+        who = who.group(1) if who else None
+        if not who and ip:  # the event's flag is as of the knock; a later join counts too
+            names = {(x.get("minecraft") or {}).get("player") for x in (m.get("recent") or [])
+                     if (x.get("source") or {}).get("ip") == ip and x.get("event", {}).get("kind") == "join"}
+            who = ", ".join(sorted(n for n in names if n)) or None
+        lines = []  # (text, colour)
+        if kind == "probe":
+            if src.get("via") == "lan":
+                lines.append(("From your own network (LAN).", GREEN))
+            elif who:
+                lines.append((f"{who}'s address: likely their own server list.", GREEN))
+            else:
+                lines.append(("No one has played from this address.", PEACH))
+        elif e.get("message"):
+            lines.append((e["message"], TEXT))
+        lines.append((self.MC_MEANING.get(kind, ""), DIMTEXT if kind != "probe" else TEXT))
+        place = ", ".join(x for x in (geo.get("city_name"), (geo.get("region_iso_code") or "").split("-")[-1] or None,
+                                      geo.get("country_iso_code")) if x)
+        org = re.sub(r",? (LLC|Inc\.?|Ltd\.?|GmbH|Communications)$", "", net.get("organization_name") or "")
+        org = re.sub(r",? (LLC|Inc\.?|Ltd\.?|GmbH|Communications)$", "", org)
+        if src.get("via") == "lan":
+            place = "LAN"
+        if place:
+            lines.append((f"From {place}" + (f" \u00b7 {org}" if org else ""), SKY))
+        if ip:
+            same = [x for x in (m.get("recent") or []) if (x.get("source") or {}).get("ip") == ip]
+            kinds = {}
+            for x in same:
+                k = x.get("event", {}).get("kind", "?")
+                kinds[k] = kinds.get(k, 0) + 1
+            seen = ", ".join(f"{n} {k}" for k, n in kinds.items())
+            lines.append((f"{ip}" + (f" \u00b7 seen: {seen}" if seen else ""), DIMTEXT))
+        if mc.get("server"):
+            lines.append((f"Server: {mc['server']}", DIMTEXT))
+        a = Approval("info", f"{word.upper()} \u00b7 {when}", e.get("message", ""), "deck key")
+        a.lines = [(t, c) for t, c in lines if t]
+        a.color = color or YELLOW
+        d = await self.ask(a, 120)
+        if d == "kibana":
+            url = self.cfg.get("minecraft", {}).get("dashboard", "")
+            if ip and url:
+                q = urllib.parse.quote(f"source.ip:\"{ip}\"")
+                url += f"?_g=(time:(from:now-7d,to:now))&_a=(query:(language:kuery,query:'{q}'))"
+            if url:
+                await self.send_agent({"action": {"type": "exec", "argv": ["xdg-open", url]}})
+        elif d == "claude":
+            sess = self.session_to_focus()
+            await self.send_agent({"action": {
+                "type": "claude-new", "where": (sess or {}).get("where") or {},
+                "prompt": ("On the Stream Deck MC watch page I pressed this mc-watch event:\n"
+                           + json.dumps(e, indent=1)[:3000]
+                           + "\nExplain it in plain words: who or what this probably is, whether it's "
+                             "anything to worry about, and what (if anything) I should do. Read-only: "
+                             "look things up (Elastic, the server logs on hacktop/elastic), but don't "
+                             "ban, kick, deploy or change anything until I say so.")}})
+
     def _mc_slot(self, act, key):
         m = self._mc() or {}
         items = m.get(key) or []
@@ -575,7 +1019,7 @@ class Gate:
         "leave": ("#1e1e2e", "#7f849c", "out"),
         "probe": ("#1e1e2e", "#f9e2af", "knock"),
         "auth_fail": ("#f38ba8", "#11111b", "REFUSED"),
-        "scan": ("#cba6f7", "#11111b", "SCAN"),
+        "scan": (MAROON, CRUST, "SCAN"),
         "op": ("#f38ba8", "#11111b", "OP"),
         "command": ("#313244", "#fab387", "cmd"),
     }
@@ -614,7 +1058,7 @@ class Gate:
                 bg, fg = ("#f9e2af", "#11111b") if flash else ("#11111b", "#f9e2af")
                 return bg, fg, f"{name}\nNEW\n{ago}", False, None
             if not o.get("known"):  # a regular: has played here before
-                return "#1e1e2e", "#89b4fa", f"{name}\n{ago}", False, None
+                return BASE, LAVENDER, f"{name}\n{ago}", False, None
             return "#1e1e2e", "#a6e3a1", f"{name}\n{ago}", False, None
         # mc-event
         e = self._mc_slot(act, "recent")
@@ -655,14 +1099,7 @@ class Gate:
         if t == "mc-event":
             e = self._mc_slot(act, "recent")
             if e:
-                src = e.get("source") or {}
-                extra = "\n".join(x for x in (
-                    f"IP {src['ip']}" if src.get("ip") else "",
-                    f"network: {(src.get('as') or {}).get('organization_name')}" if (src.get("as") or {}).get(
-                        "organization_name") else "",
-                    e.get("@timestamp", "")) if x)
-                await self.send_agent({"action": {"type": "notify", "title": "Minecraft",
-                                                  "body": f"{e.get('message', '')}\n{extra}"}})
+                await self.mc_event_card(e, m or {})
             return
         if self.mc_asking or not m:
             return
@@ -739,18 +1176,18 @@ class Gate:
     def _game_state_text(self, g, s):
         ra = g.get("running_action") or ""
         if ra == f"{s['alias']}-up":
-            return "#f9e2af", "#11111b", "starting"
+            return MAUVE, CRUST, "starting"
         if ra == f"{s['alias']}-down":
-            return "#f9e2af", "#11111b", "stopping"
+            return MAUVE, CRUST, "stopping"
         st = s.get("state")
         if st == "failed":
             return "#f38ba8", "#11111b", "FAILED"
         if st == "active" and s.get("ready"):
             return "#a6e3a1", "#11111b", self._players(g, s, short=True) or "up"
         if st in ("active", "activating"):
-            return "#f9e2af", "#11111b", "loading"
+            return MAUVE, CRUST, "loading"
         if st == "deactivating":
-            return "#f9e2af", "#11111b", "stopping"
+            return MAUVE, CRUST, "stopping"
         return "#181825", "#6c7086", "off"
 
     def game_look(self, spec, act):
@@ -772,7 +1209,7 @@ class Gate:
             when = (b.get("finished") or "").split(" ")
             last = when[2][:5] if len(when) >= 3 else ""
             if b.get("state") in ("activating", "active", "deactivating"):
-                return "#f9e2af", "#11111b", "Backing\nup...", False
+                return MAUVE, CRUST, "Backing\nup...", False
             if b.get("state") == "failed" or b.get("result") not in ("", "success"):
                 return "#f38ba8", "#11111b", "Backup\nFAILED\n" + last, False
             return "#313244", "#cdd6f4", "Back up\nnow" + (f"\nlast {last}" if last else ""), False
@@ -784,7 +1221,7 @@ class Gate:
         if failed:
             return "#f38ba8", "#11111b", f"FAILED\n{self._game_label(failed[0]['alias'])}", False
         if g.get("busy"):
-            return "#f9e2af", "#11111b", f"Busy\n{g.get('running_action') or ''}", False
+            return MAUVE, CRUST, f"Busy\n{g.get('running_action') or ''}", False
         up = [s for s in servers if self._game_up(s) or s.get("state") == "deactivating"]
         if not up:
             return "#181825", "#6c7086", "Nothing\nup", False
@@ -895,7 +1332,7 @@ class Gate:
     def session_to_focus(self):
         """Who most needs you: waiting first, then the latest to finish,
         then the latest to start working."""
-        rank = {"waiting": 0, "idle": 1, "working": 2}
+        rank = {"waiting": 0, "terminal": 0, "idle": 1, "working": 2}
         best = sorted(self.claude.values(),
                       key=lambda s: (rank.get(s["state"], 3), -s.get("changed", 0)))
         return best[0] if best else None
@@ -906,13 +1343,58 @@ class Gate:
             await self.send_agent({"action": {"type": "focus-terminal", "where": sess["where"]}})
 
     def claude_summary(self):
-        states = {s["state"] for s in self.claude.values()}
+        states = {"waiting" if s["state"] == "terminal" else s["state"] for s in self.claude.values()}
         if not states:
             return "none"
         for st in ("waiting", "working"):
             if st in states:
                 return st
         return "done"
+
+    def motion_for(self, spec, bg):
+        """-> (motion, slide): motion None | "pulse" | "flash"; slide = a
+        sliding progress bar. Mostly from the colour language: mauve keys
+        are busy, so they pulse with a bar."""
+        act = spec.get("action") or {}
+        t = act.get("type")
+        if t in NIX_ACTIONS:
+            host = act.get("host") or self.nix_host
+            if host in self.rebooting and t in ("nix-host", "nix-info", "nix-op", "deploy"):
+                if t != "nix-op" or act.get("op") == "reboot":
+                    return "flash", False
+        if t == "claude-summary" and self.claude_summary() == "waiting":
+            return "pulse", False
+        if t in ("alert-key", "alert-inbox") and bg == RED:
+            return "flash", False
+        if bg == MAUVE:
+            return "pulse", True
+        return None, False
+
+    def render_key(self, idx, spec):
+        bg, fg, label, _ = self.look(spec)
+        motion, slide = self.motion_for(spec, bg)
+        now = time.monotonic()
+        if self.blink_on(spec):  # Claude pointing at this key: swap colours
+            bg, fg = ROSEWATER, CRUST
+        elif motion == "flash" and int(now * 2) % 2:
+            bg, fg = CRUST, bg
+        elif motion == "pulse":
+            phase = int(now * 5) % 10  # ~2 s breathing, 10 steps (cache-friendly)
+            bg = blend(bg, CRUST, 0.35 * (1 - math.cos(2 * math.pi * phase / 10)) / 2)
+        bar = self.bar_for(spec) or (("slide", self.tick % 12) if slide else None)
+        return self.key_image(bg, fg, label, idx in self.pressed,
+                              spec.get("icon") or self.dynamic_icon(spec), bar)
+
+    def animated(self, spec):
+        if self.blink_matches(spec):
+            return True
+        t = (spec.get("action") or {}).get("type")
+        if t == "claude-summary" and self.claude_summary() == "working":
+            return True
+        if t in MC_ACTIONS and self.mc_alarm_visible():
+            return True
+        bg = self.look(spec)[0]
+        return self.motion_for(spec, bg) != (None, False)
 
     def bar_for(self, spec):
         """Progress bar under a claude-summary key: a sliding block while
@@ -1097,6 +1579,8 @@ class Gate:
         a = self.approvals[0]
         if a.kind == "questions":
             return self.question_images(a)
+        if a.kind == "info":
+            return self.info_images(a)
         rows, cols = self.deck.key_layout()
         w, h = self.key_size()
         text_rows = rows - 1
@@ -1157,6 +1641,52 @@ class Gate:
             images[i] = self.key_image(bg, fg, label, i in self.pressed)
         return images
 
+    def info_images(self, a):
+        """An info card: coloured title, then wrapped lines (each its own
+        colour) across the top two rows; Kibana / OK / Ask Claude below."""
+        rows, cols = self.deck.key_layout()
+        w, h = self.key_size()
+        text_rows = rows - 1
+        W, H = w * cols, h * text_rows
+        canvas = Image.new("RGB", (W, H), CRUST)
+        draw = ImageDraw.Draw(canvas)
+        draw.text((8, 5), a.title[:44], font=ImageFont.truetype(self.font_path, 15), fill=getattr(a, "color", YELLOW))
+        y = 26
+        for size in (14, 13, 12, 11):
+            font = ImageFont.truetype(self.font_path, size)
+            wrapped = []
+            for text, color in getattr(a, "lines", []):
+                cur = ""
+                for word in text.split():
+                    nxt = f"{cur} {word}".strip()
+                    if draw.textlength(nxt, font=font) <= W - 16:
+                        cur = nxt
+                    else:
+                        wrapped.append((cur, color))
+                        cur = word
+                wrapped.append((cur, color))
+            if 26 + len(wrapped) * (size + 3) + 12 <= H - 2 or size == 11:
+                break
+        for text, color in wrapped:
+            if y < h and y + size > h - 4:  # would straddle the gap between key rows
+                y = h + 5
+            if y + size > H - 2:
+                break
+            draw.text((8, y), text, font=font, fill=color)
+            y += size + 3
+        images = {}
+        for r in range(text_rows):
+            for c in range(cols):
+                tile = canvas.crop((c * w, r * h, (c + 1) * w, (r + 1) * h))
+                images[r * cols + c] = PILHelper.to_native_key_format(self.deck, tile)
+        base = text_rows * cols
+        buttons = {base: (SURFACE0, SKY, "Kibana"), base + cols // 2: (GREEN, CRUST, "OK"),
+                   base + cols - 1: (SURFACE0, BLUE, "Ask\nClaude")}
+        for i in range(base, base + cols):
+            bg, fg, label = buttons.get(i, (CRUST, CRUST, ""))
+            images[i] = self.key_image(bg, fg, label, i in self.pressed)
+        return images
+
     def redraw(self):
         if not self.deck:
             return
@@ -1172,12 +1702,7 @@ class Gate:
                 for idx in range(self.deck.key_count()):
                     spec = keys[idx] if idx < len(keys) else None
                     if spec:
-                        bg, fg, label, _ = self.look(spec)
-                        if self.blink_on(spec):  # flash: swap colours
-                            bg, fg = "#f5e0dc", "#11111b"
-                        img = self.key_image(bg, fg, label, idx in self.pressed,
-                                             spec.get("icon") or self.dynamic_icon(spec), self.bar_for(spec))
-                        self.deck.set_key_image(idx, img)
+                        self.deck.set_key_image(idx, self.render_key(idx, spec))
                     else:
                         self.deck.set_key_image(idx, None)
         except Exception as e:  # transport errors mid-unplug
@@ -1232,6 +1757,11 @@ class Gate:
             if idx == base + cols // 2:
                 self.resolve(a, "ok")
             return
+        if a.kind == "info":
+            d = {base: "kibana", base + cols // 2: "ok", base + cols - 1: "claude"}.get(idx)
+            if d:
+                self.resolve(a, d)
+            return
         decision = {
             base: "allow",
             base + cols - 1: "deny",
@@ -1279,6 +1809,8 @@ class Gate:
                 await self.focus_session(sessions[slot])
         elif t in HEALTH_ACTIONS:
             await self.run_health_action(act)
+        elif t in NIX_ACTIONS:
+            await self.run_nix_action(act)
         elif t in GAME_ACTIONS:
             await self.run_game_action(act)
         elif t in MC_ACTIONS:
@@ -1393,28 +1925,22 @@ class Gate:
         return self.blink_matches(spec) and int(time.monotonic() * 2) % 2 == 0
 
     async def animate(self):
-        """Redraw only the summary keys, ~8 fps, while something is working."""
+        """~8 fps: redraw only the keys that move (busy/pulsing/flashing,
+        Claude working, a key Claude is pointing at, the MC alarm)."""
         while True:
             await asyncio.sleep(0.12)
+            self.tick += 1
             if self.blink and time.monotonic() > self.blink["until"]:
                 self.blink = None
                 self.redraw()
-            if (self.blink or self.mc_alarm_visible()) and self.deck and not self.approvals:
-                phase = int(time.monotonic() * 2) % 2
-                if phase != getattr(self, "_blink_phase", None):
-                    self._blink_phase = phase
-                    self.redraw()
-            if not self.deck or self.approvals or self.claude_summary() != "working":
+            if not self.deck or self.approvals:
                 continue
-            self.tick += 1
             keys = self.cfg["pages"][self.page]
             try:
                 with self.deck:
                     for idx, spec in enumerate(keys):
-                        if spec and (spec.get("action") or {}).get("type") == "claude-summary":
-                            bg, fg, label, _ = self.look(spec)
-                            self.deck.set_key_image(idx, self.key_image(
-                                bg, fg, label, idx in self.pressed, None, self.bar_for(spec)))
+                        if spec and self.animated(spec):
+                            self.deck.set_key_image(idx, self.render_key(idx, spec))
             except Exception as e:
                 log.debug("animate: %s", e)
 
@@ -1548,10 +2074,22 @@ class Gate:
             self.goto(page)
             return {"pointing": page}
         if op == "deploy":
-            # Same as pressing the host's key on the Deploy page: shows the
-            # approval; only an Allow starts deckd-deploy@<host>.
-            self.loop.create_task(self.run_deploy(req["host"]))
+            # Same as Deploy on the host's page: shows the approval; only an
+            # Allow starts the unit.
+            self.loop.create_task(self.run_nix(req["host"], "switch"))
             return {"requested": req["host"]}
+        if op == "nix":
+            # {"host", "op": switch|test|boot|diff|reboot|rollback|gen<N>}, same Allow as the deck
+            self.loop.create_task(self.run_nix(req["host"], req["nixop"]))
+            return {"requested": req["host"], "nixop": req["nixop"]}
+        if op == "nix-status":
+            hosts = [req["host"]] if req.get("host") else self.ncfg().get("hosts", [])
+            if req.get("refresh"):
+                await asyncio.gather(*(self.fetch_gens(h) for h in hosts))
+            return {h: {"state": self.deploys.get(h, "idle"), "op": self.deploy_op.get(h),
+                        **{k: v for k, v in (self.gens.get(h) or {}).items()
+                           if k in ("ok", "err", "cur", "boot", "profile", "reboot", "list")}}
+                    for h in hosts}
         if op == "deploy-status":
             return {"deploys": self.deploys}
         if op == "rebuild-status":
@@ -1640,7 +2178,7 @@ async def main(cfg_path):
         asyncio.create_task(gate.watch_device()),
         asyncio.create_task(gate.watch_rebuild()),
         asyncio.create_task(gate.animate()),
-        asyncio.create_task(gate.watch_deploys()),
+        asyncio.create_task(gate.watch_nix()),
     ]
     await stop.wait()
     for t in tasks:

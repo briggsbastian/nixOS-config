@@ -3,7 +3,11 @@
   deckctl rebuild             ask for a rebuild; on Allow, follow it to the end
                               (exit 0 ok, 1 failed, 3 denied/timed out)
   deckctl rebuild-status      idle | running | ok | failed
-  deckctl deploy HOST         ask to deploy a server; on Allow, follow it to the end
+  deckctl deploy HOST         ask to deploy a host; on Allow, follow it to the end
+  deckctl nix HOST OP         OP = switch|test|boot|diff|reboot|rollback|gen<N>,
+                              same Allow as the deck's NixOS page; follows it
+                              (exit 0 ok, 1 failed, 3 denied/timed out)
+  deckctl gens [HOST]         generations: now / booted / boot default, per host
   deckctl say TITLE [BIG TEXT] [DETAIL]   message on the deck, waits for OK
   deckctl point PAGE k=v...   jump to PAGE and flash the key whose action matches
   deckctl approve TITLE [DETAIL]
@@ -139,7 +143,9 @@ def hook():
         except OSError:
             return  # no gate: normal prompt
         d = r.get("decision")
-        status("working" if d == "allow" else "waiting")
+        # Not answered on the deck (Ask in terminal / timeout): the prompt now
+        # lives only in the terminal, so say that on the key.
+        status("working" if d in ("allow", "deny") else "terminal")
         if d == "allow":
             decision = {"behavior": "allow"}
         elif d == "deny":
@@ -151,8 +157,10 @@ def hook():
     elif name in ("UserPromptSubmit", "PostToolUse", "SessionStart"):
         status("working" if name != "SessionStart" else "idle")
     elif name == "Notification":
-        if ev.get("notification_type") in ("permission_prompt", "idle_prompt",
-                                           "elicitation_dialog", "agent_needs_input"):
+        # idle_prompt = "Claude finished a while ago, your turn to type": not a
+        # pending approval, so it stays idle (Stop already said so). Only real
+        # prompts make the key yellow.
+        if ev.get("notification_type") in ("permission_prompt", "elicitation_dialog", "agent_needs_input"):
             status("waiting")
     elif name == "Stop":
         status("idle")
@@ -192,27 +200,40 @@ def main(argv):
             match = dict(a.split("=", 1) for a in args[1:])
             print(call({"op": "point", "page": args[0], "match": match}, 5))
             return 0
-        if cmd == "deploy":
+        if cmd in ("deploy", "nix"):
             host = args[0]
-            print(f"waiting for a press on the Stream Deck (deploy {host}) ...", file=sys.stderr, flush=True)
-            call({"op": "deploy", "host": host}, 5)
+            op = "switch" if cmd == "deploy" else args[1]
+            print(f"waiting for a press on the Stream Deck ({op} {host}) ...", file=sys.stderr, flush=True)
+            call({"op": "nix", "host": host, "nixop": op}, 5)
             seen_running = False
             for _ in range(900):  # up to ~45 min, builds included
                 time.sleep(3)
                 try:
-                    st = call({"op": "deploy-status"}, 5).get("deploys", {}).get(host)
+                    st = call({"op": "nix-status", "host": host}, 5).get(host, {}).get("state")
                 except OSError:
-                    continue  # the gate restarts when the desktop itself is deployed
+                    continue  # the gate restarts when the desktop itself is switched
                 if st == "running":
                     seen_running = True
                 elif not seen_running and _ > 45:  # past the 2-min approval window
-                    print("deploy not started (denied or timed out)", file=sys.stderr)
+                    print(f"{op} not started (denied or timed out)", file=sys.stderr)
                     return 3
                 elif seen_running and st in ("ok", "failed"):
                     print(st)
                     return 0 if st == "ok" else 1
-            print("no deploy happened (denied or timed out)", file=sys.stderr)
+            print(f"no {op} happened (denied or timed out)", file=sys.stderr)
             return 3
+        if cmd == "gens":
+            r = call({"op": "nix-status", "host": args[0] if args else None, "refresh": True}, 60)
+            for host, h in r.items():
+                if not h.get("ok"):
+                    print(f"{host}: unreachable ({h.get('err', '?')})")
+                    continue
+                print(f"{host}: now #{h.get('cur') or 'TEST'}  booted #{h.get('boot')}  default "
+                      f"#{h.get('profile')}{'  REBOOT PENDING' if h.get('reboot') else ''}  "
+                      f"[{h.get('state')} {h.get('op') or ''}]")
+                for g in h.get("list", [])[:6 if not args else 50]:
+                    print(f"   #{g['n']:<4} {time.strftime('%Y-%m-%d %H:%M', time.localtime(g['t']))}  {g['version']}")
+            return 0
         if cmd == "rebuild-status":
             print(call({"op": "rebuild-status"}, 5).get("rebuild"))
             return 0

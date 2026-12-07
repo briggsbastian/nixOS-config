@@ -163,6 +163,19 @@ let
     "cloud1" # trusts the deck's deploy key once deployed with it (2026-12-06)
   ];
   flakeHost = "nixos-kde";
+  nixOp = op: label: {
+    inherit label;
+    action = {
+      type = "nix-op";
+      inherit op;
+    };
+  };
+  nixGen = slot: {
+    action = {
+      type = "nix-gen";
+      inherit slot;
+    };
+  };
   mcPlayer = slot: {
     action = {
       type = "mc-player";
@@ -320,9 +333,16 @@ let
     # discord.com/developers with OAuth2 redirect http://localhost. Kept out
     # of the repo; tokens cached in ~/.local/state/deckd/discord-token.json.
     discord.credentialsFile = "~/.config/deckd/discord.json";
-    deploy = {
-      hosts = deployHosts;
+    # Deploy page + per-host "nixos" page (deploy/test/boot/diff/rollback/
+    # reboot, generations). The gate reads generations over the deploy key.
+    nixos = {
+      hosts = [ "desktop" ] ++ deployHosts;
+      localHost = "desktop";
+      ips = lib.genAttrs deployHosts (h: fleetHosts.${h}.ip);
+      keyFile = "/var/lib/deckd/deploy_ed25519";
+      knownHosts = "/var/lib/deckd/known_hosts";
       resultDir = "/var/lib/deckd-deploy";
+      interval = 120;
     };
     # The Elastic VM's am-bridge serves a read-only summary (cluster health,
     # newest log per host). A host whose newest log is old = a broken shipper.
@@ -402,6 +422,7 @@ let
       misc = "Misc";
       runbooks = "Runbooks";
       deploy = "Deploy";
+      nixos = "NixOS";
       games = "Games";
       minecraft = "MC watch";
       menu = "Pages";
@@ -602,7 +623,9 @@ let
       # One key per runbook (/etc/nixos/runbooks.nix); amber = an alert it
       # answers is firing. Press -> Allow -> it runs over SSH as deckd.
       runbooks = runbookPage;
-      # One key per server: press -> Allow -> deckd-deploy@<host>.
+      # One key per host (this desktop + the servers): its current generation,
+      # green = latest, orange = on an old/test generation, "reboot" = kernel
+      # changed. Press -> that host's NixOS page.
       deploy = lib.genList (
         i:
         if i == 4 then
@@ -611,20 +634,40 @@ let
           status
         else
           let
+            hosts = [ "desktop" ] ++ deployHosts;
             slots = [ 0 1 2 3 5 6 7 8 9 10 11 12 13 ];
             pos = lib.lists.findFirstIndex (x: x == i) null slots;
           in
-          if pos != null && pos < builtins.length deployHosts then
+          if pos != null && pos < builtins.length hosts then
             {
-              label = "Deploy\n${builtins.elemAt deployHosts pos}";
               action = {
-                type = "deploy";
-                host = builtins.elemAt deployHosts pos;
+                type = "nix-host";
+                host = builtins.elemAt hosts pos;
               };
             }
           else
             null
       ) 15;
+      # The host picked on the Deploy page. Every op but Diff asks for an
+      # Allow first. Row 2 = Rollback + the four newest generations (green =
+      # running now; press another = switch to it); "Older" pages back.
+      nixos = [
+        { action.type = "nix-info"; } # press: refresh + every generation in a popup
+        (nixOp "switch" "Deploy")
+        (nixOp "test" "Test")
+        (nixOp "boot" "Boot")
+        nav
+        { action.type = "nix-rollback"; }
+        (nixGen 0)
+        (nixGen 1)
+        (nixGen 2)
+        (nixGen 3)
+        (nixOp "diff" "Diff")
+        { action.type = "nix-older"; }
+        (nixOp "reboot" "Reboot")
+        (goto "deploy" "Hosts")
+        status
+      ];
       # Ideas go here as they come up.
       misc = [
         {
@@ -678,6 +721,107 @@ let
     ps.evdev # key-hold: injects keys through /dev/uinput
   ]);
   configFile = pkgs.writeText "deckd.json" (builtins.toJSON settings);
+  # One NixOS op on one host, for deckd-deploy@ / deckd-local@ (instance
+  # "<host>-<op>"). Servers: as deckd, ssh deploy@ + its scoped sudo (nix-env,
+  # switch-to-configuration, systemd-run). The desktop: as root, locally.
+  nixop = pkgs.writeShellScript "deckd-nixop" ''
+    set -euo pipefail
+    inst="$1"
+    host="''${inst%%-*}"
+    op="''${inst#"$host"}"
+    op="''${op#-}"
+    op="''${op:-switch}"
+    [[ "$op" =~ ^(switch|test|boot|diff|reboot|gen[0-9]+)$ ]] || { echo "bad op $op"; exit 2; }
+    state=/var/lib/deckd-deploy
+    P=/nix/var/nix/profiles/system
+    sw=/run/current-system/sw/bin
+    printf '[safe]\n\tdirectory = ${flake}\n' > "$HOME/.gitconfig"
+    if [ "$host" = desktop ]; then
+      [ "$(id -u)" = 0 ] || { echo "desktop ops run as root, via deckd-local@"; exit 2; }
+      attr=${flakeHost}
+      run() { bash -c "$1"; }
+      su=""
+    else
+      ${lib.concatStrings (lib.mapAttrsToList (h: ip: ''
+        [ "$host" = ${h} ] && ip=${ip}
+      '') (lib.mapAttrs (_: v: v.ip) fleetHosts))}
+      : "''${ip:?unknown host $host}"
+      attr=$host
+      run() { ssh $NIX_SSHOPTS "deploy@$ip" "$1"; }
+      su="sudo "
+    fi
+    build() {
+      pin=()
+      ${lib.concatStrings (lib.mapAttrsToList (h: rev: ''
+        [ "$host" = ${h} ] && pin=(--override-input nixpkgs-stable ${rev})
+      '') deployPins)}
+      echo "== building $host ''${pin[*]}"
+      out=$(nix build --no-link --print-out-paths "''${pin[@]}" "${flake}#nixosConfigurations.$attr.config.system.build.toplevel")
+      echo "== $out"
+      [ "$host" = desktop ] || nix copy --to "ssh://deploy@$ip" "$out"
+    }
+    backup() {
+      if [ "$host" = hacktop ]; then
+        echo "== hacktop: world backup first"
+        run "sudo $sw/systemd-run --wait --quiet systemctl start minecraft-backup.service"
+      fi
+    }
+    case "$op" in
+      switch)
+        build
+        echo "== dry-activate"
+        run "$su$out/bin/switch-to-configuration dry-activate" 2>&1 | grep -E "would (stop|restart|start)" || true
+        backup
+        echo "== switch"
+        run "$su$sw/nix-env -p $P --set $out && $su$out/bin/switch-to-configuration switch"
+        ;;
+      test)
+        build
+        backup
+        echo "== test (the boot default is unchanged; a reboot undoes this)"
+        run "$su$out/bin/switch-to-configuration test"
+        ;;
+      boot)
+        build
+        echo "== boot (takes effect on the next reboot)"
+        run "$su$sw/nix-env -p $P --set $out && $su$out/bin/switch-to-configuration boot"
+        ;;
+      diff)
+        build
+        {
+          echo "$host: running $(run "readlink /run/current-system") vs the current /etc/nixos"
+          run "$sw/nix --extra-experimental-features nix-command store diff-closures /run/current-system $out" 2>&1 || true
+          echo
+          run "$su$out/bin/switch-to-configuration dry-activate" 2>&1 || true
+        } | tee "$state/$host.diff.tmp"
+        mv "$state/$host.diff.tmp" "$state/$host.diff"
+        ;;
+      gen*)
+        n=''${op#gen}
+        run "test -e $P-$n-link" || { echo "no generation $n on $host"; exit 1; }
+        backup
+        echo "== switch to generation $n"
+        run "$su$sw/nix-env -p $P --switch-generation $n && $su\$(readlink -f $P-$n-link)/bin/switch-to-configuration switch"
+        ;;
+      reboot)
+        backup
+        echo "== reboot in 3 s"
+        run "$su$sw/systemd-run --on-active=3 systemctl reboot"
+        ;;
+    esac
+    run "systemctl --failed --no-legend" || true
+    echo "== done"
+  '';
+  nixopResult = pkgs.writeShellScript "deckd-nixop-result" ''
+    inst="$1"
+    host="''${inst%%-*}"
+    op="''${inst#"$host"}"
+    op="''${op#-}"
+    f="/var/lib/deckd-deploy/$host.result"
+    echo "$INVOCATION_ID $SERVICE_RESULT $EXIT_STATUS ''${op:-switch}" > "$f.tmp"
+    mv "$f.tmp" "$f"
+  '';
+
   deckctl = pkgs.writeShellScriptBin "deckctl" ''
     PATH=${pkgs.libnotify}/bin:$PATH exec ${pkgs.python3}/bin/python3 -I ${./deckd/deckctl.py} "$@"
   '';
@@ -803,13 +947,14 @@ in
     script = "${config.system.build.nixos-rebuild}/bin/nixos-rebuild switch --flake ${flake}#${flakeHost}";
   };
 
-  # Fleet deploys from the deck: deckd-deploy@<host> builds /etc/nixos (with the
-  # per-host pins below), copies the closure and switches, as the deckd user
-  # with its own deploy key (trusted by every server's `deploy` user, see
-  # modules/deploy-user.nix). Same trust as deckd-rebuild: polkit lets only
-  # the gate start it, and the gate only does so after an Allow on the deck.
+  # NixOS ops from the deck. deckd-deploy@<host>-<op> (servers: as deckd, over
+  # its deploy key, which the `deploy` user trusts, see modules/deploy-user.nix)
+  # and deckd-local@<op> (this desktop: as root). op = switch | test | boot |
+  # diff | reboot | gen<N> (switch to generation N). Same trust as
+  # deckd-rebuild: polkit lets only the gate start them, and the gate only
+  # does so after an Allow on the deck (Diff, which changes nothing, needs none).
   systemd.services."deckd-deploy@" = {
-    description = "Deploy %i from the Stream Deck";
+    description = "NixOS %i from the Stream Deck";
     restartIfChanged = false;
     unitConfig.X-StopOnRemoval = false;
     serviceConfig = {
@@ -818,9 +963,7 @@ in
       Group = "deckd";
       StateDirectory = "deckd-deploy";
       CacheDirectory = "deckd-deploy";
-      ExecStopPost = "${pkgs.writeShellScript "deckd-deploy-result" ''
-        echo "$INVOCATION_ID $SERVICE_RESULT $EXIT_STATUS" > "/var/lib/deckd-deploy/$1.result"
-      ''} %i";
+      ExecStopPost = "${nixopResult} %i";
     };
     environment = {
       HOME = "/var/lib/deckd-deploy";
@@ -834,42 +977,52 @@ in
       config.nix.package.out
     ];
     scriptArgs = "%i";
+    script = "exec ${nixop} \"$1\"";
+  };
+  systemd.services."deckd-local@" = {
+    description = "NixOS %i on this desktop, from the Stream Deck";
+    restartIfChanged = false;
+    unitConfig.X-StopOnRemoval = false;
+    serviceConfig = {
+      Type = "oneshot";
+      # deckd-deploy@'s StateDirectory, shared: the gate reads results there.
+      ExecStopPost = "${nixopResult} desktop-%i";
+    };
+    # Like deckd-rebuild: own HOME so .gitconfig can mark the flake safe.
+    environment =
+      config.nix.envVars
+      // {
+        inherit (config.environment.sessionVariables) NIX_PATH;
+        HOME = "/var/lib/deckd-rebuild";
+        XDG_CACHE_HOME = "/var/cache/deckd-rebuild";
+      }
+      // config.networking.proxy.envVars;
+    path = with pkgs; [
+      coreutils
+      gnutar
+      xz.bin
+      gzip
+      gitMinimal
+      config.nix.package.out
+      config.programs.ssh.package
+    ];
+    scriptArgs = "%i";
     script = ''
-      set -euo pipefail
-      host="$1"
-      printf '[safe]\n\tdirectory = ${flake}\n' > "$HOME/.gitconfig"
-      ${lib.concatStrings (lib.mapAttrsToList (h: ip: ''
-        [ "$host" = ${h} ] && ip=${ip}
-      '') (lib.mapAttrs (_: v: v.ip) fleetHosts))}
-      : "''${ip:?unknown host $host}"
-      pin=()
-      ${lib.concatStrings (lib.mapAttrsToList (h: rev: ''
-        [ "$host" = ${h} ] && pin=(--override-input nixpkgs-stable ${rev})
-      '') deployPins)}
-      ssh_() { ssh $NIX_SSHOPTS "deploy@$ip" "$@"; }
-      echo "== building $host ''${pin[*]}"
-      out=$(nix build --no-link --print-out-paths "''${pin[@]}" "${flake}#nixosConfigurations.$host.config.system.build.toplevel")
-      echo "== $out"
-      nix copy --to "ssh://deploy@$ip" "$out"
-      echo "== dry-activate"
-      ssh_ "sudo $out/bin/switch-to-configuration dry-activate" 2>&1 | grep -E "would (stop|restart|start)" || true
-      if [ "$host" = hacktop ]; then
-        echo "== hacktop: world backup first"
-        ssh_ "sudo /run/current-system/sw/bin/systemd-run --wait --quiet systemctl start minecraft-backup.service"
-      fi
-      echo "== switch"
-      ssh_ "sudo /run/current-system/sw/bin/nix-env -p /nix/var/nix/profiles/system --set $out && sudo $out/bin/switch-to-configuration switch"
-      ssh_ "systemctl --failed --no-legend" || true
-      echo "== done"
+      mkdir -p /var/lib/deckd-rebuild /var/cache/deckd-rebuild
+      exec ${nixop} "desktop-$1"
     '';
   };
+
+  # deckd-local@ (root) writes its results next to deckd-deploy@'s.
+  systemd.tmpfiles.rules = [ "d /var/lib/deckd-deploy 0755 deckd deckd -" ];
 
   # Only the gate's user may start the rebuild, and only start it.
   security.polkit.extraConfig = ''
     polkit.addRule(function(action, subject) {
       if (action.id == "org.freedesktop.systemd1.manage-units" &&
           (action.lookup("unit") == "deckd-rebuild.service" ||
-           /^deckd-deploy@[a-z0-9]+\.service$/.test(action.lookup("unit"))) &&
+           /^deckd-deploy@[a-z0-9]+-(switch|test|boot|diff|reboot|gen[0-9]+)\.service$/.test(action.lookup("unit")) ||
+           /^deckd-local@(switch|test|boot|diff|reboot|gen[0-9]+)\.service$/.test(action.lookup("unit"))) &&
           action.lookup("verb") == "start" &&
           subject.user == "deckd") {
         return polkit.Result.YES;
