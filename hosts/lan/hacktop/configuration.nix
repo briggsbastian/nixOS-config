@@ -16,8 +16,14 @@
     ./hardware-configuration.nix
     ./minecraft.nix
     ./atm10aero.nix
+    ./nomifactory.nix
+    ./skies2aero.nix
+    ./skies2.nix
+    ./evolution2.nix
     ./minecraft-active.nix
+    ./dragonwilds.nix
     ./mc-console.nix
+    ./game-control.nix
     ./minecraft-backup.nix
     ./minecraft-restart.nix
     ./wg-proxy.nix
@@ -102,10 +108,10 @@
 
   nixpkgs.config.allowUnfree = true;
 
-  # --- Minecraft: two packs, one running ------------------------------------
+  # --- Minecraft: six packs, one running -------------------------------------
   # Both servers are built and on disk; exactly one runs at a time (12 GB heap
   # each, CI sharing the box, no swap - see minecraft-active.nix). Flip between
-  # them at runtime with `atmons-up` / `aero-up`, which needs no deploy and
+  # them at runtime with `atmons-up` / `aero-up` / `nomi-up` / `skies-up` / `skies2-up` / `evo2-up`, which needs no deploy and
   # survives a reboot. `mc-active` prints which one is current.
   #
   # `default` is only the seed for a freshly installed host: the live choice is
@@ -115,8 +121,33 @@
     servers = {
       atmons = "atmons";
       aero = "atm10aero";
+      nomi = "nomifactory";
+      skies = "skies2aero";
+      skies2 = "skies2";
+      evo2 = "evolution2";
     };
     default = "atmons";
+  };
+
+  # --- Dragonwilds: the third game server -----------------------------------
+  # Same one-at-a-time rule as the two Minecraft packs, enforced by the same
+  # systemd Conflicts= (dragonwilds.nix joins that set via
+  # alcove.minecraft.exclusiveUnits). Flip to it with `dw-up`, away from it
+  # with `atmons-up` / `aero-up`; `dw-down` parks it across reboots.
+  #
+  # Enabling this does NOT start it: /var/lib/dragonwilds/autostart seeds to
+  # "no", so a deploy installs the unit and the commands and leaves the box
+  # running whatever it was running.
+  alcove.dragonwilds = {
+    enable = true;
+    # The operator's in-game player ID, from the Dragonwilds Settings menu.
+    # Not a secret - it names an account, it does not authenticate to one, the
+    # same call atm10aero.nix makes about the operator's Mojang UUID. Mandatory:
+    # with this empty the server starts and is unusable, logging "An OwnerId is
+    # required for normal Server operation".
+    ownerId = "00022b65bfb0459988fa96c9c978623a";
+    serverName = "Dragonwilds";
+    worldName = "Gielinor";
   };
 
   # --- User ------------------------------------------------------------------

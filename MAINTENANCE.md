@@ -1,3 +1,4 @@
+| FTB Evolution 2 (MC 26.1.2, Java 25, + Thaumaturge by hand) | `evolution2` | `minecraft-server-evolution2` | `/srv/minecraft/evolution2` |
 # Fleet maintenance
 
 How to run the fleet day to day. Everything is deployed with Colmena from the
@@ -374,14 +375,18 @@ sudo systemctl start minecraft-backup      # ~4 min: save-off is held for the wh
 journalctl -u minecraft-backup -o cat | grep '^prune:'
 ```
 
-## The Minecraft servers (ATMons / ATM10 Aeronautics)
+## The Minecraft servers (ATMons / ATM10 Aeronautics / Nomifactory / FTB Skies 2: Aero / FTB Skies 2 / FTB Evolution 2)
 
-hacktop carries **two** modpack servers and runs **exactly one** at a time:
+hacktop carries **six** modpack servers and runs **exactly one** at a time:
 
 | Pack | Server name | Unit | World |
 |---|---|---|---|
 | All the Mons (ATMons) | `atmons` | `minecraft-server-atmons` | `/srv/minecraft/atmons` |
 | ATM10 Aeronautics | `atm10aero` | `minecraft-server-atm10aero` | `/srv/minecraft/atm10aero` |
+| Nomifactory CEu (Expert, 1.12.2) | `nomifactory` | `minecraft-server-nomifactory` | `/srv/minecraft/nomifactory` |
+| FTB Skies 2: Aero | `skies2aero` | `minecraft-server-skies2aero` | `/srv/minecraft/skies2aero` |
+| FTB Skies 2 (plain, not Aero) | `skies2` | `minecraft-server-skies2` | `/srv/minecraft/skies2` |
+| FTB Evolution 2 (MC 26.1.2, Java 25, + Thaumaturge added by hand) | `evolution2` | `minecraft-server-evolution2` | `/srv/minecraft/evolution2` |
 
 ### Swapping packs
 
@@ -389,9 +394,18 @@ hacktop carries **two** modpack servers and runs **exactly one** at a time:
 ssh hacktop@192.168.1.26
 mc-active            # which pack is selected right now
 sudo aero-up         # switch to ATM10 Aeronautics
+sudo nomi-up         # switch to Nomifactory
+sudo skies-up        # switch to FTB Skies 2: Aero
+sudo skies2-up       # switch to FTB Skies 2 (plain)
+sudo evo2-up         # switch to FTB Evolution 2
 sudo atmons-up       # switch back
 sudo aero-down       # stop it, and keep it stopped across reboots
 ```
+
+The same commands are buttons in the **Game servers** panel on https://mgmt.lan
+(LAN only, no login): each button runs exactly the matching `<alias>-up` /
+`<alias>-down`, via `hosts/lan/hacktop/game-control.nix` (security model in its
+header). Dragonwilds (`dw`) is in the panel too.
 
 No deploy is involved and the flip survives a reboot — the choice is runtime
 state in `/var/lib/minecraft/{active,autostart}`, seeded on a fresh box from

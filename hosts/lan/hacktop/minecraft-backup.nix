@@ -246,10 +246,11 @@ in
 
         # Wait for the server to say it finished. Bounded: a 371-mod world can
         # take a while, but not forever, and we would rather take a
-        # crash-consistent backup than skip a night.
+        # crash-consistent backup than skip a night. 1.13+ says "Saved the
+        # game"; 1.12 (Nomifactory) says "Saved the world".
         for _ in $(seq 1 120); do
           if journalctl -u "$unit" --since "$flush_since" --no-pager -o cat 2>/dev/null \
-             | grep -qa 'Saved the game'; then
+             | grep -qaE 'Saved the (game|world)'; then
             quiesced=1
             break
           fi
@@ -259,7 +260,7 @@ in
         if [ "$quiesced" = 1 ]; then
           echo "world quiesced (save-all flush confirmed)"
         else
-          echo "WARNING: no 'Saved the game' within 120s - taking a crash-consistent tar" >&2
+          echo "WARNING: no 'Saved the game/world' within 120s - taking a crash-consistent tar" >&2
         fi
       else
         # A stopped server is the most consistent state there is: nothing is

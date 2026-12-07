@@ -93,7 +93,25 @@ pkgs.testers.runNixOSTest {
           aero = "atm10aero";
         };
         default = "atmons";
+
+        # What hosts/lan/hacktop/dragonwilds.nix sets. The Dragonwilds MODULE
+        # is deliberately not imported here - it would drag steamcmd, an FHS
+        # runtime and a 5.5 GB runtime download into a VM test. What needs
+        # guarding is the switch contract, and that is indifferent to what is
+        # behind the unit; the fake below is the same trick the two fake
+        # Minecraft servers already use.
+        exclusiveUnits = [ "dragonwilds.service" ];
+        standDownFiles = [ "/var/lib/dragonwilds/autostart" ];
       };
+
+      # Stand-in for the Dragonwilds server and its boot unit. Between them
+      # they reproduce the only two things the cross-game contract relies on:
+      # a long-running service that Conflicts= can stop, and a boot unit that
+      # reads an autostart file and would start it again.
+      systemd.tmpfiles.rules = [
+        "d /var/lib/dragonwilds 0755 root root - -"
+        "f /var/lib/dragonwilds/autostart 0644 root root - no"
+      ];
 
       # Same mkVMOverride reasoning as tests/minecraft-console.nix: the qemu-vm
       # module applies priority 10 to `fileSystems`, outranking mkForce, so only
@@ -121,7 +139,38 @@ pkgs.testers.runNixOSTest {
       };
 
       systemd.sockets = (fakeServer "atmons").sockets // (fakeServer "atm10aero").sockets;
-      systemd.services = (fakeServer "atmons").services // (fakeServer "atm10aero").services;
+      systemd.services =
+        (fakeServer "atmons").services
+        // (fakeServer "atm10aero").services
+        // {
+          # No wantedBy, exactly like the real one: dragonwilds-active decides.
+          dragonwilds = {
+            description = "fake Dragonwilds server";
+            serviceConfig.Type = "simple";
+            # Mirrors the real unit. on-failure rather than always, but a
+            # Conflicts-driven stop is a clean stop either way - and if that ever
+            # stopped being true, this is where it would show up.
+            serviceConfig.Restart = "on-failure";
+            script = "while true; do sleep 86400; done";
+          };
+
+          dragonwilds-active = {
+            description = "fake Dragonwilds boot unit";
+            wantedBy = [ "multi-user.target" ];
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+            };
+            script = ''
+              autostart=no
+              if [ -r /var/lib/dragonwilds/autostart ]; then
+                autostart=$(tr -d '[:space:]' < /var/lib/dragonwilds/autostart)
+              fi
+              [ "$autostart" = yes ] || exit 0
+              systemctl start dragonwilds.service
+            '';
+          };
+        };
     };
 
   testScript = ''
@@ -241,5 +290,43 @@ pkgs.testers.runNixOSTest {
         assert_only("atmons", "atm10aero")
         assert machine.succeed("cat /var/lib/minecraft/autostart").strip() == "yes"
         assert machine.succeed("mc-active").strip() == "atmons"
+
+    with subtest("a Minecraft pack and Dragonwilds cannot both be up"):
+        # The RAM arithmetic that makes the two packs exclusive is about the
+        # box, not about Minecraft: ~8-12 GB either way, 31 GiB total, no swap,
+        # CI peaking near 9 GB alongside. A third game server that is merely
+        # conventionally exclusive is the same OOM lottery.
+        machine.succeed("systemctl start dragonwilds.service")
+        machine.wait_for_unit("dragonwilds.service")
+        machine.sleep(5)
+        assert running("minecraft-server-atmons") != "active", \
+            "Dragonwilds started while a Minecraft pack was still up"
+
+        # ...and the reverse direction, which is the one systemd only gives
+        # you implicitly. If the implicit reverse Conflicts ever stopped being
+        # generated, this is what catches it.
+        machine.succeed("atmons-up")
+        machine.wait_for_unit("minecraft-server-atmons.service")
+        machine.sleep(5)
+        assert running("dragonwilds") != "active", \
+            "a Minecraft pack started while Dragonwilds was still up"
+
+    with subtest("starting a pack parks Dragonwilds for the NEXT boot too"):
+        # Conflicts= stops what is running now and says nothing about boot.
+        # Two autostart files reading "yes" is two servers racing for the same
+        # RAM with the OOM killer as tiebreak, so `<alias>-up` writes "no" into
+        # the other game's file. atmons-up ran just above.
+        assert machine.succeed("cat /var/lib/dragonwilds/autostart").strip() == "no"
+        assert machine.succeed("cat /var/lib/minecraft/autostart").strip() == "yes"
+
+        machine.shutdown()
+        machine.start()
+        machine.wait_for_unit("multi-user.target")
+        machine.wait_for_unit("minecraft-server-atmons.service")
+        machine.wait_for_unit("dragonwilds-active.service")
+        machine.sleep(5)
+        assert running("dragonwilds") != "active", \
+            "Dragonwilds came up alongside a Minecraft pack after a reboot"
+        assert_only("atmons", "atm10aero")
   '';
 }

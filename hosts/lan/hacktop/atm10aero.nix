@@ -12,7 +12,7 @@
 #
 # The ServerFiles zip is ~929 MB. To avoid re-downloading it when the store
 # path gets GC'd, pre-seed from a local copy with:
-#   nix-store --add-fixed sha256 ATM10AERO-0.6.0-server.zip
+#   nix-store --add-fixed sha256 ATM10AERO-0.6.1-server.zip
 {
   config,
   pkgs,
@@ -22,29 +22,29 @@
 
 let
   serverFiles = pkgs.fetchurl {
-    # "All the Mods 10 Aeronautics" project 1644918, server pack file 8908841.
+    # "All the Mods 10 Aeronautics" project 1644918, server pack file 8936183.
     #
-    # The CDN path splits the file id as 4 digits / the rest: 8908841 becomes
-    # 8908/841. Note MAINTENANCE.md's rule about stripping leading zeros from
-    # the second group - it does not bite here (841 has none), but the next
+    # The CDN path splits the file id as 4 digits / the rest: 8936183 becomes
+    # 8936/183. Note MAINTENANCE.md's rule about stripping leading zeros from
+    # the second group - it does not bite here (183 has none), but the next
     # pack bump may land on an id where it does, and a wrong path is a 403.
-    url = "https://mediafilez.forgecdn.net/files/8908/841/ATM10AERO-0.6.0-server.zip";
-    hash = "sha256-8LwB3csjQxo9P74VpKummMkCWn0OFNw30jNTpB5AEiw=";
+    url = "https://mediafilez.forgecdn.net/files/8936/183/ATM10AERO-0.6.1-server.zip";
+    hash = "sha256-/2xciS4RtAML4IyHd7bu49Qw0171pNy6cto3m2PsC80=";
   };
 
   # Unpack once at build time; the zip has no top-level directory. Its top level
-  # is config/ datapacks/ defaultconfigs/ kubejs/ mods/ plus startserver.{sh,bat}
+  # is config/ defaultconfigs/ kubejs/ mods/ plus startserver.{sh,bat}
   # and SERVER_CONTENTS.txt. The start scripts and the NeoForge installer they
   # would fetch are dropped - nix-minecraft's offline launcher replaces both.
   serverPack = pkgs.stdenvNoCC.mkDerivation {
     pname = "atm10aero-server-pack";
-    version = "0.6.0";
+    version = "0.6.1";
     src = serverFiles;
     nativeBuildInputs = [ pkgs.unzip ];
     sourceRoot = ".";
     installPhase = ''
       mkdir -p $out
-      cp -r config datapacks defaultconfigs kubejs mods $out/
+      cp -r config defaultconfigs kubejs mods $out/
 
       # Crash Assistant is a client-side crash-report GUI whose required mixin
       # plugin dies at bootstrap headless (MixinInitialisationError for
@@ -201,20 +201,12 @@ in
       defaultconfigs = "${serverPack}/defaultconfigs";
       kubejs = "${serverPack}/kubejs";
 
-      # The pack ships datapacks/sawmill.zip at the server root, which is not
-      # where Minecraft looks - world datapacks load from world/datapacks/. The
-      # pack's own start script never moves it either, so left alone the sawmill
-      # recipes simply never load, silently.
-      #
-      # Nested `files` paths are safe: the module mkdir -p's the parent and its
-      # cleanup removes only this exact path, so nothing else under world/ is at
-      # risk.
-      #
-      # LISTED BY HAND, one entry per datapack. Re-check `unzip -Z1 <zip> |
-      # grep ^datapacks/` on every pack bump: a datapack added upstream will not
-      # appear here on its own, and its absence is invisible in-game until
-      # someone notices a recipe missing.
-      "world/datapacks/sawmill.zip" = "${serverPack}/datapacks/sawmill.zip";
+      # Up to 0.6.0 the pack shipped datapacks/sawmill.zip at the server root,
+      # which is not where Minecraft looks, so it was linked into
+      # world/datapacks/ here. 0.6.1 dropped datapacks/ from the server zip.
+      # Re-check `unzip -Z1 <zip> | grep ^datapacks/` on every pack bump: if
+      # one comes back, it has to be linked into world/datapacks/ by hand
+      # again, or its recipes silently never load.
     };
   };
 
@@ -235,7 +227,7 @@ in
   # PrivateUsers, ProtectHome, ...) but misses these. The JVM JIT needs W+X so
   # MemoryDenyWriteExecute stays off, and /srv must stay writable so "full"
   # rather than "strict". This closes the escalation path from a compromised
-  # modpack (433 mods + KubeJS, all executing arbitrary code as the minecraft
+  # modpack (430 mods + KubeJS, all executing arbitrary code as the minecraft
   # user) toward the root-owned CI runner token and WireGuard key on this box.
   systemd.services.minecraft-server-atm10aero.serviceConfig = {
     NoNewPrivileges = true;

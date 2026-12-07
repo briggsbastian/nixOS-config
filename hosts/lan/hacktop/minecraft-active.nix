@@ -125,6 +125,27 @@ let
         chmod 0644 "$tmp"
         mv -f "$tmp" ${autostartFile}
 
+        # Park every other game server on the box for the next boot. See the
+        # standDownFiles option for why Conflicts= alone is not enough. The
+        # temp file is created in the TARGET's directory, not ours, so the
+        # rename stays atomic even when that is a different filesystem.
+        #
+        # Piped into `while read` rather than written as `for peer in <list>`
+        # for the same reason the `known` match below is a case on a variable:
+        # with exactly one entry shellcheck rejects the for-loop as SC2043, so
+        # a literal list would build or fail depending on HOW MANY other game
+        # servers this host happens to have. This shape is valid for any size.
+        ${lib.optionalString (cfg.standDownFiles != [ ]) ''
+          printf '%s\n' ${lib.escapeShellArgs cfg.standDownFiles} | while read -r peer; do
+            peerDir=$(dirname "$peer")
+            install -d -m 0755 "$peerDir"
+            peerTmp=$(mktemp "$peerDir/.autostart.XXXXXX")
+            printf '%s\n' no > "$peerTmp"
+            chmod 0644 "$peerTmp"
+            mv -f "$peerTmp" "$peer"
+          done
+        ''}
+
         # A pack that crash-looped parks its unit in `failed`, and a plain
         # start then refuses. Clearing first makes this one recovery attempt.
         systemctl reset-failed ${unitOf name}.service ${unitOf name}.socket 2>/dev/null || true
@@ -230,6 +251,38 @@ in
       default = stateDir;
       description = "Directory holding the `active` and `autostart` state files.";
     };
+
+    exclusiveUnits = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "dragonwilds.service" ];
+      description = ''
+        Units outside the nix-minecraft set that must not run alongside a
+        Minecraft server, added to every server's `Conflicts=`.
+
+        The RAM arithmetic in the header is about this box, not about
+        Minecraft: a third game server is the same 8-12 GB against the same
+        31 GiB and the same absent swap. This is how one gets into the
+        exclusion set without this module having to know what it is.
+      '';
+    };
+
+    standDownFiles = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "/var/lib/dragonwilds/autostart" ];
+      description = ''
+        Other game servers' `autostart` files, which `<alias>-up` writes "no"
+        into.
+
+        `Conflicts=` above stops a rival server that is running RIGHT NOW, and
+        that is all it does. It says nothing about the next boot, where each
+        game's own boot unit reads its own autostart file - and two files
+        saying "yes" is two servers racing for the same RAM, with the OOM
+        killer picking the winner. Writing "no" here is what makes a flip
+        deterministic across a reboot as well as immediately.
+      '';
+    };
   };
 
   config = lib.mkIf (cfg.servers != { }) {
@@ -278,7 +331,8 @@ in
           name = unitOf name;
           # NixOS validates these against the unit-name pattern, so the `.service`
           # suffix is required - a bare unit name is rejected at eval.
-          value.conflicts = map (n: "${unitOf n}.service") (lib.filter (n: n != name) serverNames);
+          value.conflicts =
+            map (n: "${unitOf n}.service") (lib.filter (n: n != name) serverNames) ++ cfg.exclusiveUnits;
         }) serverNames
       )
       // {

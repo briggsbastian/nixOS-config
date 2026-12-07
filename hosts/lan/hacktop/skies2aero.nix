@@ -1,0 +1,265 @@
+# hosts/lan/hacktop/skies2aero.nix
+#
+# FTB Skies 2: Aero (Minecraft 1.21.1, NeoForge 21.1.250), a skyblock pack on
+# Create Aeronautics - the fourth modpack server on this box. As with the
+# others, which pack is actually running is decided at runtime by
+# minecraft-active.nix; read that first for why only one may be up and where
+# `skies-up` / `skies-down` come from.
+#
+# Different from the other packs in how the server files arrive:
+#
+#   - There is NO server zip. FTB does not publish one on its own API (its
+#     server "download" is a native installer binary that fetches the files at
+#     run time), and the CurseForge project (1611302) carries only the client
+#     zip. What FTB does publish is the version manifest: every file of the
+#     pack with its install path, a download URL and a sha256, flagged
+#     clientonly where the server should not have it. That flag is what the
+#     FTB installer itself uses to pick the server set.
+#   - So `serverPack` below is a single fixed-output derivation that reads that
+#     manifest and fetches the non-clientonly files - ~11.4k of them, ~1.1 GB,
+#     mostly from files.feed-the-beast.com's content-addressed blob store, the
+#     mods from edge.forgecdn.net. Each file is checked against the manifest's
+#     sha256, and the whole tree is pinned by `outputHash`. The manifest itself
+#     cannot be pinned by hash on its own (the API response carries live
+#     play/install counters), which is fine: anything it changes that matters
+#     changes the tree and fails `outputHash`, loudly.
+#
+# The pack's own targets (checked in the build below, so a wrong version id
+# fails at build rather than at boot): MC 1.21.1, NeoForge 21.1.250, Java 21.
+# FTB lists 6 GB minimum / 8 GB recommended.
+#
+# To avoid re-downloading 11k files after a GC, keep a root on the store path
+# or copy it back from hacktop (`nix copy --from ssh://...`) before a rebuild.
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}:
+
+let
+  version = "1.13.0";
+
+  # FTB API ids. Pack 134 is "FTB Skies 2: Aero" (NOT plain "FTB Skies 2",
+  # which is pack 129 / CurseForge 1294237 - a different pack). Version id
+  # 100527 is release 1.13.0. On a bump, change both `version` and
+  # `versionId` and re-derive `outputHash` (set it to lib.fakeHash and build).
+  packId = 134;
+  versionId = 100527;
+  neoforgeVersion = "21.1.250";
+
+  serverPack = pkgs.stdenvNoCC.mkDerivation {
+    pname = "ftb-skies2aero-server-pack";
+    inherit version;
+
+    nativeBuildInputs = [
+      pkgs.curl
+      pkgs.jq
+      pkgs.cacert
+    ];
+    SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+
+    dontUnpack = true;
+    dontFixup = true;
+
+    buildPhase = ''
+      runHook preBuild
+
+      curl -fsSL --retry 5 \
+        https://api.feed-the-beast.com/v1/modpacks/public/modpack/${toString packId}/${toString versionId} \
+        -o manifest.json
+
+      # Guard the ids: the wrong versionId would otherwise build a perfectly
+      # hash-consistent tree for the wrong pack or loader.
+      jq -e '.status == "success"
+             and .id == ${toString versionId} and .parent == ${toString packId}
+             and .name == "${version}"
+             and any(.targets[]; .name == "neoforge" and .version == "${neoforgeVersion}")
+             and any(.targets[]; .name == "minecraft" and .version == "1.21.1")' \
+        manifest.json >/dev/null
+
+      # One TSV row per server-side file: url, relative path, sha256, size.
+      # Paths come as "./dir" + name; normalise to "dir/name".
+      jq -r '.files[] | select(.clientonly | not)
+             | [ .url,
+                 ((.path | sub("^\\./"; "") | sub("/$"; "")) as $d
+                   | if $d == "" or $d == "." then .name else $d + "/" + .name end),
+                 .hashes.sha256,
+                 (.size | tostring) ]
+             | @tsv' manifest.json > files.tsv
+
+      # Refuse anything that would escape $out.
+      if cut -f2 files.tsv | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+        echo "manifest contains an unsafe path" >&2
+        exit 1
+      fi
+
+      mkdir -p $out
+      : > curl.cfg
+      while IFS=$'\t' read -r url path sha size; do
+        mkdir -p "$out/$(dirname "$path")"
+        # curl does not create an output file for an empty body, so zero-byte
+        # entries (.gitkeep, empty region files) are made here instead.
+        if [ "$size" = 0 ]; then
+          : > "$out/$path"
+        else
+          printf 'url = "%s"\noutput = "%s"\n' "$url" "$out/$path" >> curl.cfg
+        fi
+        printf '%s  %s\n' "$sha" "$out/$path" >> sums
+      done < files.tsv
+
+      # -L: the edge.forgecdn.net mod URLs 302 to mediafilez.
+      curl -fsSL --retry 5 --retry-all-errors --parallel --parallel-max 16 -K curl.cfg
+      sha256sum --quiet -c sums
+
+      echo "fetched $(wc -l < files.tsv) server files"
+      runHook postBuild
+    '';
+
+    dontInstall = true;
+
+    outputHashMode = "recursive";
+    outputHashAlgo = "sha256";
+    outputHash = "sha256-gaF6YOPp9q9CDEdZk2yhMVm9qOAph/BWjE07LBaTEvw=";
+  };
+
+  # JVM GC/safepoint log target, outside the backed-up server directory - same
+  # reasoning as atm10aero.nix.
+  gcLogDir = "/var/log/minecraft-skies2aero";
+in
+{
+  # The nix-minecraft module import and overlay come from minecraft.nix.
+
+  services.minecraft-servers.servers.skies2aero = {
+    enable = true;
+
+    # Started only by minecraft-active.nix, never by the boot target - see the
+    # same note in atm10aero.nix.
+    autoStart = false;
+
+    # The loader build the manifest names (checked in `serverPack`). The JVM
+    # override is load-bearing, exactly as in atm10aero.nix and minecraft.nix:
+    # unpinned, nix-minecraft resolves `java_versions.getLatest 21`, which is
+    # Java 25 today, and a 441-mod NeoForge 21.1 pack breaks on it. FTB's own
+    # manifest pins its runtime to Java 21 too.
+    package = pkgs.neoforgeServers.neoforge-1_21_1-21_1_250.override {
+      jre_headless = pkgs.jdk21_headless;
+    };
+    # 25565, opened centrally by minecraft-active.nix.
+    openFirewall = false;
+
+    managementSystem = {
+      tmux.enable = false;
+      systemd-socket.enable = true;
+    };
+
+    # Non-durable in-game /op, as in atm10aero.nix: ops live here.
+    operators.br1gg_s = {
+      uuid = "525337e6-f77e-413a-8e56-c7d81899a5f5";
+      level = 4;
+    };
+
+    # 8 GB fixed heap - FTB's recommendation for this pack - with the same
+    # Aikar-style G1 set as the other 1.21 packs. RAM budget only holds
+    # because the servers are mutually exclusive:
+    #   8 GB heap + ~3.6 GB non-heap + ~9 GB CI peak = ~20.6 GB of 31 GiB.
+    # If it GC-thrashes under load (441 mods, Create Aeronautics, KubeJS),
+    # 12 GB is what atm10aero runs with a similar mod set.
+    jvmOpts = [
+      "-Xms8G"
+      "-Xmx8G"
+      "-XX:+UseG1GC"
+      "-XX:+ParallelRefProcEnabled"
+      "-XX:MaxGCPauseMillis=200"
+      "-XX:+UnlockExperimentalVMOptions"
+      "-XX:+DisableExplicitGC"
+      "-XX:+AlwaysPreTouch"
+      "-XX:G1NewSizePercent=30"
+      "-XX:G1MaxNewSizePercent=40"
+      "-XX:G1HeapRegionSize=8M"
+      "-XX:G1ReservePercent=20"
+      "-XX:G1HeapWastePercent=5"
+      "-XX:G1MixedGCCountTarget=4"
+      "-XX:InitiatingHeapOccupancyPercent=15"
+      "-XX:G1MixedGCLiveThresholdPercent=90"
+      "-XX:G1RSetUpdatingPauseTimePercent=5"
+      "-XX:SurvivorRatio=32"
+      "-XX:+PerfDisableSharedMem"
+      "-XX:MaxTenuringThreshold=1"
+
+      # Same GC/safepoint log as atm10aero.nix, and the same HAZARD: an
+      # unwritable path is a JVM that refuses to start. No `*` - jvmOpts are
+      # interpolated unquoted into a bash script.
+      "-Xlog:gc,gc+cpu,gc+heap,safepoint:file=${gcLogDir}/gc.log:time,uptime,level,tags:filecount=5,filesize=32M"
+    ];
+
+    # The pack ships its wanted server.properties as default-server.properties,
+    # which the Default Server Properties mod copies in only when no
+    # server.properties exists - and nix-minecraft always writes one. So its
+    # keys are restated here (level-type=normal, generate-structures, nether,
+    # gamemode, compression are vanilla defaults and left out). spawn-protection
+    # 0 matters: new players spawn in the FTB Team Bases lobby at the world
+    # spawn, and vanilla's 16-block protection would stop non-ops using it.
+    serverProperties = {
+      motd = "FTB Skies 2: Aero ${version}";
+      difficulty = "normal";
+      allow-flight = true;
+      spawn-protection = 0;
+      simulation-distance = 10;
+      view-distance = 10;
+      # false: the mc-claude typing bar (desktop/mc-claude.nix) runs `title`
+      # every 2s, and each one would echo to ops as a [Server: ...] chat line.
+      broadcast-console-to-ops = false;
+      # Open to anyone, with Mojang auth pinned - the same call, and the same
+      # compensating controls, as atm10aero.nix.
+      white-list = false;
+      online-mode = true;
+    };
+
+    # Mods read-only from the store, as in atm10aero.nix. Everything else is a
+    # writable copy, refreshed from the store on every start (edits discarded).
+    #
+    # Deliberately NOT deployed from the manifest's server set: resourcepacks/,
+    # shaderpacks/ and configureddefaults/ (client options and keybinds) - FTB
+    # flags them server-side but nothing on a dedicated server reads them.
+    symlinks = {
+      mods = "${serverPack}/mods";
+    };
+    files = {
+      config = "${serverPack}/config";
+      # Seeded into world/serverconfig/ at world creation (FTB Ranks, Chunks,
+      # Quests, Team Bases defaults all live here).
+      defaultconfigs = "${serverPack}/defaultconfigs";
+      kubejs = "${serverPack}/kubejs";
+
+      # Global datapacks (ftb, ftb-unification, loot: the pack's recipes and
+      # loot), loaded from <server>/datapacks by FTB Obsidian - NOT
+      # world/datapacks, which is why this differs from atm10aero.nix's
+      # sawmill entry. A copy rather than a symlink: vanilla's pack discovery
+      # runs paths through its symlink validator, and a rejected pack is a
+      # warning in the log and missing recipes in game, not a failed start.
+      datapacks = "${serverPack}/datapacks";
+
+      # The pre-built lobby/island region files FTB Team Bases copies into the
+      # world when it is FIRST created (config/ftbteambases-startup.snbt). A
+      # copy for the same reason: a store symlink as the root of a directory
+      # walk is exactly what a non-link-following walk silently skips, and the
+      # result would be a void spawn on a fresh world. Nested so that the
+      # mod's own runtime state beside it (ftbteambases/pending_purge.json) is
+      # left alone and survives restarts.
+      "ftbteambases/pregen_initial" = "${serverPack}/ftbteambases/pregen_initial";
+    };
+  };
+
+  # Guarantees the -Xlog target exists and is writable before the server starts.
+  systemd.tmpfiles.rules = [
+    "d ${gcLogDir} 0755 minecraft minecraft - -"
+  ];
+
+  # Same hardening as the other packs, for the same reason.
+  systemd.services.minecraft-server-skies2aero.serviceConfig = {
+    NoNewPrivileges = true;
+    ProtectSystem = "full";
+    LogRateLimitIntervalSec = 0;
+  };
+}
