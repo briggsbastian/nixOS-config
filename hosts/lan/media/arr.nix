@@ -204,6 +204,18 @@
             ];
           }
         ];
+        # Reject releases whose audio is not the show's original language.
+        # "Not Original" rather than "Not English" so anime and foreign shows
+        # keep their original audio (Lupin III stays Japanese). TRaSH's
+        # WEB-1080p profile already scores it -10000; it is stated here so the
+        # intent survives a profile change, and to match the Radarr instance.
+        custom_formats = [
+          {
+            trash_ids = [ "ae575f95ab639ba5d15f663bf019e3e8" ]; # Language: Not Original
+            assign_scores_to = [ { trash_id = "72dae194fc92bf828f32cde7744e51a1"; } ];
+            score = -10000;
+          }
+        ];
       };
       radarr.movies = {
         base_url = "http://127.0.0.1:7878";
@@ -241,6 +253,20 @@
               "712d74cd88bceb883ee32f773656b1f5" # Sing-Along Versions
               "bfd8eb01832d646a0a89c4deb46f8564" # Upscaled
             ];
+          }
+        ];
+        # Same as the Sonarr instance: original audio only. Note that this
+        # matches on the language Radarr PARSES from the release title, and
+        # French MULTi releases parse as English - those two full-disc ISOs
+        # that came in French were stopped by BR-DISK, not by this.
+        custom_formats = [
+          {
+            trash_ids = [ "d6e9318c875905d6cfb5bee961afcea9" ]; # Language: Not Original
+            assign_scores_to = [
+              { trash_id = "d1d67249d3890e49bc12e275d989a7e9"; }
+              { trash_id = "fd161a61e3ab826d3a22d53f935696dd"; }
+            ];
+            score = -10000;
           }
         ];
       };
