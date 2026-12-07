@@ -148,13 +148,7 @@ let
         null
   ) 15;
   flake = "/etc/nixos";
-  # Held nixpkgs bumps: deploy these hosts against the nixpkgs-stable they run
-  # today (a newer one means a new kernel/JDK -> server restart + reboot). Drop
-  # an entry to let that host take the tree's lock.
-  deployPins = {
-    hacktop = "github:NixOS/nixpkgs/6d65bfc1bcef2ef39a239d38e577e92a89fb0f07";
-    media = "github:NixOS/nixpkgs/6d65bfc1bcef2ef39a239d38e577e92a89fb0f07";
-  };
+  # (Held nixpkgs for hacktop/media now lives in flake.nix: nixpkgs-held.)
   deployHosts = [
     "mgmt"
     "media"
@@ -751,12 +745,8 @@ let
       su="sudo "
     fi
     build() {
-      pin=()
-      ${lib.concatStrings (lib.mapAttrsToList (h: rev: ''
-        [ "$host" = ${h} ] && pin=(--override-input nixpkgs-stable ${rev})
-      '') deployPins)}
-      echo "== building $host ''${pin[*]}"
-      out=$(nix build --no-link --print-out-paths "''${pin[@]}" "${flake}#nixosConfigurations.$attr.config.system.build.toplevel")
+      echo "== building $host"
+      out=$(nix build --no-link --print-out-paths "${flake}#nixosConfigurations.$attr.config.system.build.toplevel")
       echo "== $out"
       [ "$host" = desktop ] || nix copy --to "ssh://deploy@$ip" "$out"
     }

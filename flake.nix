@@ -53,6 +53,12 @@
     # windows (a bad deploy takes down the house's DNS/PKI). Currently the same
     # nixos-26.05 rev as nixpkgs-stable, proven on the other servers first.
     nixpkgs-mgmt.url = "github:NixOS/nixpkgs/8f0500b9660505dc3cb647775fe9a978a74b5283";
+    # hacktop + media held on the nixos-26.05 rev they run: the next stable
+    # brings a new kernel/JDK (= a game-server restart + reboot). Bump this, or
+    # move a host back to nixpkgs-stable in `servers`, deliberately. It used to
+    # be a deploy-time --override-input, which also stripped the git revision
+    # from the build (HostConfigDrift showed them as "dirty").
+    nixpkgs-held.url = "github:NixOS/nixpkgs/6d65bfc1bcef2ef39a239d38e577e92a89fb0f07";
     # The morning newspaper app, fetched from Forgejo over SSH. follows
     # nixpkgs-stable so it adds no extra nixpkgs to the lock; the app builds
     # against stable, independent of mgmt's deliberately-stale pin.
@@ -207,7 +213,7 @@
       # list feeds both the nixosConfiguration and the Colmena node, so they
       # never drift.
       serverModules = name: meta: [
-        (mkVersionInfo nixpkgs-stable)
+        (mkVersionInfo (meta.nixpkgs or nixpkgs-stable))
         ./modules/common.nix
         ./modules/users.nix # pinned-UID `briggs`; media opts out (Phase B)
         ./modules/internal-ca.nix
@@ -231,6 +237,7 @@
       servers = {
         hacktop = {
           zone = "lan";
+          nixpkgs = inputs.nixpkgs-held;
           targetHost = fleetHosts.hacktop.ip;
           tags = [
             "server"
@@ -240,6 +247,7 @@
         };
         media = {
           zone = "lan";
+          nixpkgs = inputs.nixpkgs-held;
           targetHost = fleetHosts.media.ip;
           tags = [
             "server"
@@ -270,7 +278,7 @@
       # on unstable.
       mkServerSystem =
         name: meta:
-        nixpkgs-stable.lib.nixosSystem {
+        (meta.nixpkgs or nixpkgs-stable).lib.nixosSystem {
           system = "x86_64-linux";
           specialArgs = { inherit inputs; }; # lets a host module reach another input
           modules = serverModules name meta;
@@ -335,7 +343,12 @@
           meta = {
             nixpkgs = import nixpkgs-stable { system = "x86_64-linux"; };
             # mgmt builds against its own pinned nixpkgs -> churn-free cutover.
-            nodeNixpkgs.mgmt = import nixpkgs-mgmt { system = "x86_64-linux"; };
+            nodeNixpkgs = {
+              mgmt = import nixpkgs-mgmt { system = "x86_64-linux"; };
+            }
+            // nixpkgs.lib.mapAttrs (_: m: import m.nixpkgs { system = "x86_64-linux"; }) (
+              nixpkgs.lib.filterAttrs (_: m: m ? nixpkgs) servers
+            );
             specialArgs = { inherit inputs; }; # mirror mkServerSystem so host modules can reach other inputs under Colmena too
           };
           mgmt = mkMgmtColmenaNode;
