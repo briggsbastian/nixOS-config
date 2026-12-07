@@ -68,6 +68,37 @@ in
     "${pkgs.bash}/bin/sh -c '${pkgs.coreutils}/bin/rm -f /var/lib/suricata/update/sources/*.yaml'"
   ];
 
+  # One slow source fails the whole update, and nothing retries it.
+  #
+  # 2026-12-06 11:55: sslbl.abuse.ch took >30 s to serve one tarball, the
+  # download hit "The read operation timed out", and `suricata-update update`
+  # exited 1. That single fetch threw away the other four sources too. The same
+  # file came down in under a second at 18:07. Nothing retried in between.
+  # The unit stayed `failed` and SystemdUnitFailed paged until an unrelated
+  # deploy happened to rerun it. Without that deploy, it would have waited for
+  # the next 24h timer run.
+  #
+  # Retry instead: three attempts, ten minutes apart, then give up and land in
+  # `failed`. A source that's really gone still pages, about 30 min later.
+  #
+  # startLimitIntervalSec is load-bearing. systemd's default window is 10 s, and
+  # three starts never fit inside it when they're 10 min apart. Without this, the
+  # burst limit is never reached. The unit would retry forever in
+  # `activating (auto-restart)`, which SystemdUnitFailed cannot see. Three
+  # failures in 30 min also stays below SystemdUnitCrashLooping (>5 in 15m), so
+  # a transient blip pages nothing.
+  #
+  # The engine keeps running its loaded rules throughout. The only cost of a
+  # failed update is a ruleset up to a day stale.
+  systemd.services.suricata-update = {
+    serviceConfig = {
+      Restart = "on-failure";
+      RestartSec = "10min";
+    };
+    startLimitBurst = 3;
+    startLimitIntervalSec = 3600;
+  };
+
   services.suricata = {
     enable = true;
 
@@ -75,7 +106,7 @@ in
     # choice here - the header comment above said "Emerging Threats Open
     # ruleset (enabledSources default)", which was only ever a third true.
     #
-    # Trimmed to five on the principle that an alert reaching a phone must be
+    # Trimmed to five (now four, see sslbl-c2 below) on the principle that an alert reaching a phone must be
     # something a person would act on. Rulesets built to generate *leads for an
     # analyst to triage* are a different tool, and routing them into the same
     # ntfy pipeline as NodeDown is how a notification channel becomes noise.
@@ -102,13 +133,18 @@ in
     #                        on normal traffic by design - informational.
     #   ptrules/open         decent quality, but adds volume on top of et/open
     #                        without covering anything this estate needs.
+    #   abuse.ch/sslbl-c2    dropped 2026-12-06. abuse.ch deprecated it on
+    #                        2025-01-03 (the source index warns on every run),
+    #                        so the "C2 intel" had been frozen for almost two
+    #                        years. It was also the fetch that timed out and
+    #                        failed the 2026-12-06 update. Dead data with a
+    #                        live failure mode.
     #
     # This trim removes ~1% of observed alert volume. It is about signal
     # quality, not volume - the volume problem is sid 2200121, handled below.
     enabledSources = [
       "et/open"
       "abuse.ch/sslbl-blacklist"
-      "abuse.ch/sslbl-c2"
       "abuse.ch/sslbl-ja3"
       "stamus/lateral"
     ];

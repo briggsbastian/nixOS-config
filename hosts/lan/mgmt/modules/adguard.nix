@@ -17,6 +17,12 @@ _:
       dns = {
         bind_hosts = [ "0.0.0.0" ];
         port = 53;
+        # AdGuard's default is 20 qps, bucketed per /24 - i.e. the whole LAN
+        # shared one 20 qps budget, and a single busy browser hit it 30-60
+        # times a day. Excess queries are dropped silently, so clients sat out
+        # a resolver timeout before retrying: "sites randomly hang". This is a
+        # LAN-only resolver (no WAN exposure), so no rate limit is needed.
+        ratelimit = 0;
         upstream_dns = [
           "https://dns.quad9.net/dns-query"
           "9.9.9.9"

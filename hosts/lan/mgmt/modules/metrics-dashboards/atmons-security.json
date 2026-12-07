@@ -44,14 +44,14 @@
           "refId": "A",
           "datasource": { "type": "loki", "uid": "loki" },
           "queryType": "range",
-          "expr": "sum(count_over_time({unit=~\"minecraft-server-(atmons|atm10aero).service\"} |= `joined the game` [5m]))",
+          "expr": "sum(count_over_time({unit=~\"minecraft-server-(atmons|atm10aero|nomifactory|skies2aero|skies2|evolution2).service\"} |= `joined the game` [5m]))",
           "legendFormat": "joins"
         },
         {
           "refId": "B",
           "datasource": { "type": "loki", "uid": "loki" },
           "queryType": "range",
-          "expr": "sum(count_over_time({unit=~\"minecraft-server-(atmons|atm10aero).service\"} |= `left the game` [5m]))",
+          "expr": "sum(count_over_time({unit=~\"minecraft-server-(atmons|atm10aero|nomifactory|skies2aero|skies2|evolution2).service\"} |= `left the game` [5m]))",
           "legendFormat": "leaves"
         }
       ]
@@ -86,7 +86,7 @@
           "refId": "A",
           "datasource": { "type": "loki", "uid": "loki" },
           "queryType": "range",
-          "expr": "{unit=~\"minecraft-server-(atmons|atm10aero).service\"} |~ `joined the game|left the game|logged in with entity id|lost connection`"
+          "expr": "{unit=~\"minecraft-server-(atmons|atm10aero|nomifactory|skies2aero|skies2|evolution2).service\"} |~ `joined the game|left the game|logged in with entity id|lost connection`"
         }
       ]
     },
@@ -122,7 +122,7 @@
           "refId": "A",
           "datasource": { "type": "loki", "uid": "loki" },
           "queryType": "range",
-          "expr": "sum(count_over_time({unit=~\"minecraft-server-(atmons|atm10aero).service\"} |= `Can't keep up` [5m]))",
+          "expr": "sum(count_over_time({unit=~\"minecraft-server-(atmons|atm10aero|nomifactory|skies2aero|skies2|evolution2).service\"} |= `Can't keep up` [5m]))",
           "legendFormat": "events"
         }
       ]
@@ -141,7 +141,7 @@
           "refId": "A",
           "datasource": { "type": "loki", "uid": "loki" },
           "queryType": "range",
-          "expr": "max_over_time({unit=~\"minecraft-server-(atmons|atm10aero).service\"} |= `Can't keep up` | regexp `Running (?P<ms>[0-9]+)ms` | unwrap ms [5m])",
+          "expr": "max_over_time({unit=~\"minecraft-server-(atmons|atm10aero|nomifactory|skies2aero|skies2|evolution2).service\"} |= `Can't keep up` | regexp `Running (?P<ms>[0-9]+)ms` | unwrap ms [5m])",
           "legendFormat": "ms behind"
         }
       ]
@@ -159,7 +159,7 @@
           "refId": "A",
           "datasource": { "type": "loki", "uid": "loki" },
           "queryType": "range",
-          "expr": "{unit=~\"minecraft-server-(atmons|atm10aero).service\"} |= `<<`"
+          "expr": "{unit=~\"minecraft-server-(atmons|atm10aero|nomifactory|skies2aero|skies2|evolution2).service\"} |= `<<`"
         }
       ]
     },

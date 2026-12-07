@@ -178,6 +178,46 @@ in
         ];
       }
 
+      # hacktop's wired link is a USB Realtek adapter (r8152, lan0). On
+      # 2026-12-07 it fell off the USB bus: traffic failed over to Wi-Fi,
+      # Minecraft players timed out, and nothing alerted. A node_exporter
+      # carrier rule can't catch this, because the node job scrapes hacktop
+      # over lan0's own IP: the lan0 series vanish and up goes 0, and the
+      # outage (~4 min) stayed under NodeDown's 5m. So probe node_exporter's
+      # port on both addresses instead; HacktopWiredDown fires when the wired
+      # IP stops answering while the Wi-Fi one still does. (:9100 is open to
+      # mgmt on every interface, see modules/metrics.nix.) .241 is hacktop's
+      # Wi-Fi DHCP lease, not in fleet-hosts.nix.
+      {
+        job_name = "blackbox-hacktop-links";
+        metrics_path = "/probe";
+        params.module = [ "tcp_connect" ];
+        static_configs = [
+          {
+            targets = [ "192.168.1.26:9100" ];
+            labels.link = "lan0";
+          }
+          {
+            targets = [ "192.168.1.241:9100" ];
+            labels.link = "wifi";
+          }
+        ];
+        relabel_configs = [
+          {
+            source_labels = [ "__address__" ];
+            target_label = "__param_target";
+          }
+          {
+            target_label = "instance";
+            replacement = "hacktop";
+          }
+          {
+            target_label = "__address__";
+            replacement = "127.0.0.1:${toString blackboxPort}";
+          }
+        ];
+      }
+
       # The public Minecraft front door, probed end to end: this TCP connect
       # traverses Linode's firewall, cloud1's DNAT, the WireGuard tunnel, and
       # the server on hacktop - if any link breaks, MinecraftPathDown fires.
@@ -336,6 +376,21 @@ in
                   summary: "NAS unreachable ({{ $labels.instance }})"
                   description: "NFS on the NAS has not answered for 10m - media library and the only backup copy of PKI/secrets/IPAM both live there."
 
+              # hacktop's USB Ethernet (lan0) is gone but the box is still up on
+              # Wi-Fi. See the blackbox-hacktop-links job for why this is a probe
+              # and not a carrier rule. If both links are down, NodeDown covers it.
+              - alert: HacktopWiredDown
+                expr: |
+                  probe_success{job="blackbox-hacktop-links",link="lan0"} == 0
+                  and on(instance)
+                  probe_success{job="blackbox-hacktop-links",link="wifi"} == 1
+                for: 1m
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "hacktop wired link (lan0) down, running on Wi-Fi"
+                  description: "192.168.1.26 has not answered for 1m but hacktop's Wi-Fi address still does. The USB Ethernet adapter likely fell off the bus (kernel: r8152 USB disconnect); reseat it. Minecraft players will lag or time out on Wi-Fi."
+
           - name: backups
             rules:
               # mgmt-backup.service writes this timestamp on every successful
@@ -478,6 +533,9 @@ in
               - alert: NasBackupStoreFillingUp
                 expr: |
                   predict_linear(minecraft_backup_store_free_bytes[14d], 30 * 24 * 3600) < 0
+                  and predict_linear(minecraft_backup_store_free_bytes[7d], 30 * 24 * 3600) < 0
+                # Both windows: a 14d line alone kept firing for a week after a
+                # big cleanup (2026-12-07: 240 GiB free, 7d trend +221 GiB).
                 for: 6h
                 labels:
                   severity: warning
@@ -606,7 +664,7 @@ in
           # new pack here whenever one is added there.
           - alert: MinecraftTickLag
             expr: |
-              sum(count_over_time({unit=~"minecraft-server-(atmons|atm10aero).service"} |= `Can't keep up` [15m])) > 10
+              sum(count_over_time({unit=~"minecraft-server-(atmons|atm10aero|nomifactory|skies2aero|skies2|evolution2).service"} |= `Can't keep up` [15m])) > 10
             for: 0m
             labels: { severity: warning }
             annotations:
@@ -619,7 +677,7 @@ in
           # every restart and be muted within a week.
           - alert: MinecraftServerCrash
             expr: |
-              sum(count_over_time({unit=~"minecraft-server-(atmons|atm10aero).service"} |= `Encountered an unexpected exception` [10m])) > 0
+              sum(count_over_time({unit=~"minecraft-server-(atmons|atm10aero|nomifactory|skies2aero|skies2|evolution2).service"} |= `Encountered an unexpected exception` [10m])) > 0
             for: 0m
             labels: { severity: critical }
             annotations:
