@@ -19,6 +19,7 @@
     ./hardware-configuration.nix
     ./arr.nix
     ./kapowarr.nix
+    ./arr-request.nix
     ../../../modules/media-hardening.nix
   ];
 
