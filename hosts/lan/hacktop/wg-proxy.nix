@@ -24,7 +24,7 @@
         # cloud1 (Linode us-sea)
         publicKey = "rLBfuy8uF0mQF4OVs9piBZEUIdrs/E2dSpSNPSUjEVk=";
         allowedIPs = [ "10.100.0.0/24" ];
-        endpoint = "172.234.232.185:51820";
+        endpoint = "172.238.33.98:51820";
         persistentKeepalive = 25; # hold the NAT mapping open from our side
       }
     ];

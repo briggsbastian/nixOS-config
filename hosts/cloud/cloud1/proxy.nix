@@ -115,4 +115,69 @@
       }
     '';
   };
+
+  # Public entry point for the Dragonwilds server on hacktop, down the same
+  # tunnel. Deliberately a SECOND table rather than more rules in the one
+  # above: proxy-metrics.nix parses `nft -j list chain ip minecraft-proxy
+  # forward-limit` by name, so folding these in would either rename the table
+  # out from under that scraper or leave a chain whose counters mean two
+  # different games at once. Separate tables also mean a mistake here cannot
+  # take the Minecraft path down. Multiple base chains may share a hook and
+  # priority in nftables; both run.
+  #
+  # Path: player -> enp0s3:7777/udp -> DNAT 10.100.0.2:7777 (hacktop over wg-mc)
+  #
+  # THE PUBLIC PORT IS 7777, NOT OBSCURED, and that is a reluctant decision
+  # rather than an oversight. Minecraft hides behind 24799 because an SRV
+  # record (_minecraft._tcp) lets a player still type a bare hostname. There is
+  # no SRV equivalent for this game: players join by address, the port is part
+  # of what they type, and the Epic Online Services layer the server registers
+  # with advertises the port it is bound to. So the choice was a non-default
+  # port plus every player needing to get it right, or the default port plus
+  # internet-wide scans finding it. The compensating control is the world
+  # password (alcove.dragonwilds.worldPasswordFile) - which, unlike Minecraft,
+  # is the ONLY control this server has: no whitelist, no username bans, and
+  # the masquerade below makes every player 10.100.0.1 to hacktop, so IP bans
+  # are as meaningless here as they are there.
+  networking.nftables.tables.dragonwilds-proxy = {
+    family = "ip";
+    content = ''
+      chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "enp0s3" udp dport 7777 dnat to 10.100.0.2:7777
+      }
+      chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "wg-mc" udp dport 7777 masquerade
+      }
+
+      # Same per-source throttle as the Minecraft chain, and the same reason
+      # it can only live here: after the masquerade, hacktop sees one address
+      # for everybody. UDP has no handshake, so `ct state new` here means "a
+      # flow conntrack has not seen before" - one per joining client, not one
+      # per packet, which is why a 10/minute budget does not touch a player
+      # who is already in the world.
+      set dw_ratelimit {
+        type ipv4_addr
+        flags dynamic
+        timeout 1m
+      }
+      chain forward-limit {
+        type filter hook forward priority filter; policy accept;
+
+        # Attribution, exactly as in the Minecraft chain: this is the only
+        # point on the estate where a player's real address still exists. The
+        # rate limit throttles the LOGGING, not the traffic - `limit` is a
+        # matcher, so once exceeded the rule stops matching and the packet
+        # carries on untouched.
+        oifname "wg-mc" udp dport 7777 ct state new \
+          limit rate 20/second burst 40 packets \
+          log prefix "dw-conn " level notice
+
+        oifname "wg-mc" udp dport 7777 ct state new \
+          add @dw_ratelimit { ip saddr limit rate over 10/minute burst 10 packets } \
+          counter drop
+      }
+    '';
+  };
 }
