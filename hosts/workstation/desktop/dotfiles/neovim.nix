@@ -6,7 +6,7 @@
     defaultEditor = true;
     viAlias = true;
     vimAlias = true;
-    colorschemes.gruvbox.enable = true;
+    colorschemes.moonfly.enable = true;
     opts = {
       number = true;
       relativenumber = true;
@@ -18,6 +18,7 @@
       telescope.enable = true;
       treesitter.enable = true;
       colorizer.enable = true;
+      markview.enable = true; # in-buffer markdown preview (:Markview toggle)
 
       # Git tooling.
       gitsigns.enable = true; # gutter hunks: stage/reset/preview, blame, hunk nav
@@ -30,6 +31,23 @@
       lsp = {
         enable = true;
         servers.ols.enable = true;
+        servers.basedpyright.enable = true; # Python LSP (e.g. TFWR saves with __builtins__.py)
+      };
+      # Popup completion as you type, fed by the LSP.
+      cmp = {
+        enable = true;
+        autoEnableSources = true;
+        settings.sources = [
+          { name = "nvim_lsp"; }
+          { name = "buffer"; }
+          { name = "path"; }
+        ];
+        settings.mapping = {
+          "<C-Space>" = "cmp.mapping.complete()";
+          "<CR>" = "cmp.mapping.confirm({ select = true })";
+          "<Tab>" = "cmp.mapping.select_next_item()";
+          "<S-Tab>" = "cmp.mapping.select_prev_item()";
+        };
       };
     };
     keymaps = [
@@ -37,6 +55,18 @@
         mode = "n";
         key = "<leader>ff";
         action = "<cmd>Telescope find_files<cr>";
+      }
+      {
+        mode = "n";
+        key = "<leader>mv";
+        action = "<cmd>Markview toggle<cr>";
+        options.desc = "Markview: toggle preview";
+      }
+      {
+        mode = "n";
+        key = "<leader>ms";
+        action = "<cmd>Markview splitToggle<cr>";
+        options.desc = "Markview: toggle split preview";
       }
 
       # Git UIs

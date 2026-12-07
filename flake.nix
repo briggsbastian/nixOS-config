@@ -8,6 +8,13 @@
     nix-flatpak = {
       url = "github:gmodena/nix-flatpak";
     };
+    # SteamOS's Gaming Mode (gamescope + Steam Deck UI) on NixOS. The desktop
+    # boots into it as a living-room console; Plasma stays as Desktop Mode.
+    # Desktop-only, so it follows unstable like the desktop does.
+    jovian = {
+      url = "github:Jovian-Experiments/Jovian-NixOS";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     nixvim = {
       url = "github:nix-community/nixvim";
     };
@@ -138,6 +145,7 @@
             ./hosts/workstation/desktop/configuration.nix
             home-manager.nixosModules.home-manager
             nix-flatpak.nixosModules.nix-flatpak
+            inputs.jovian.nixosModules.default
             {
               home-manager.useGlobalPkgs = true;
               home-manager.useUserPackages = true;

@@ -8,6 +8,7 @@
     ./dotfiles/neovim.nix
     ./dotfiles/git.nix
     ./dotfiles/alacritty.nix
+    ./dotfiles/kitty.nix
     ./dotfiles/tmux.nix
     ./dotfiles/nixpkgs-overlays.nix
   ];
