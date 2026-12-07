@@ -20,3 +20,4 @@ ai-docs/
 *.swp
 .direnv/
 .DS_Store
+__pycache__/
