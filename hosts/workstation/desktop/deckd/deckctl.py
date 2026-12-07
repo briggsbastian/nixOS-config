@@ -6,7 +6,8 @@
   deckctl deploy HOST         ask to deploy a host; on Allow, follow it to the end
   deckctl nix HOST OP         OP = switch|test|boot|diff|reboot|rollback|gen<N>,
                               same Allow as the deck's NixOS page; follows it
-                              (exit 0 ok, 1 failed, 3 denied/timed out)
+                              (exit 0 ok, 4 switched but a unit failed,
+                              1 failed, 3 denied/timed out)
   deckctl gens [HOST]         generations: now / booted / boot default, per host
   deckctl say TITLE [BIG TEXT] [DETAIL]   message on the deck, waits for OK
   deckctl point PAGE k=v...   jump to PAGE and flash the key whose action matches
@@ -217,9 +218,9 @@ def main(argv):
                 elif not seen_running and _ > 45:  # past the 2-min approval window
                     print(f"{op} not started (denied or timed out)", file=sys.stderr)
                     return 3
-                elif seen_running and st in ("ok", "failed"):
-                    print(st)
-                    return 0 if st == "ok" else 1
+                elif seen_running and st in ("ok", "warn", "failed"):
+                    print(st if st != "warn" else "warn: switched, but a unit failed to start")
+                    return {"ok": 0, "warn": 4}.get(st, 1)
             print(f"no {op} happened (denied or timed out)", file=sys.stderr)
             return 3
         if cmd == "gens":

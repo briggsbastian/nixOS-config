@@ -440,6 +440,9 @@ for l in system-*-link; do echo "gen $l $(stat -c %Y $l) $(readlink -f $l) $(cat
             return MAUVE, CRUST, f"{op}..."
         if st == "failed":
             return "#f38ba8", "#11111b", f"{op} FAILED"
+        if st == "warn":
+            # switched fine, but a unit failed to start: heads-up, not failure
+            return PEACH, CRUST, "unit failed"
         if not info.get("ok"):
             return "#181825", "#585b70", "?" if not info else "unreach"
         if info.get("cur") is None:
@@ -669,6 +672,16 @@ for l in system-*-link; do echo "gen $l $(stat -c %Y $l) $(readlink -f $l) $(cat
         elif st == "failed":
             await self.send_agent({"action": {"type": "notify", "title": f"{host}: {op} FAILED",
                                               "body": f"journalctl -u {unit}"}})
+        elif st == "warn":
+            try:
+                with open(f"{self.ncfg()['resultDir']}/{host}.units") as f:
+                    units = f.read().strip() or "a unit"
+            except OSError:
+                units = "a unit"
+            await self.send_agent({"action": {"type": "notify",
+                                              "title": f"{host}: {op} done, but {units} failed",
+                                              "body": f"The new system is active. Check {units} on {host}; "
+                                                      f"the deploy log is journalctl -u {unit}"}})
 
     async def watch_nix(self):
         n = self.ncfg()
@@ -707,7 +720,7 @@ for l in system-*-link; do echo "gen $l $(stat -c %Y $l) $(readlink -f $l) $(cat
                     try:
                         with open(f"{n['resultDir']}/{host}.result") as f:
                             res = f.read().split()
-                        st = "ok" if len(res) > 1 and res[1] == "success" else "failed"
+                        st = {"success": "ok", "warn": "warn"}.get(res[1] if len(res) > 1 else "", "failed")
                         if len(res) > 3:
                             self.deploy_op.setdefault(host, res[3])
                     except OSError:

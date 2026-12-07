@@ -750,6 +750,19 @@ let
       echo "== $out"
       [ "$host" = desktop ] || nix copy --to "ssh://deploy@$ip" "$out"
     }
+    # switch-to-configuration exits 4 when the new system IS active but some
+    # unit failed to (re)start: a heads-up, not a failed deploy. Keep the unit
+    # names so the deck can say which (the gate can't read this journal).
+    activate() {
+      rm -f "$state/$host.units"
+      set +e
+      run "$1" 2>&1 | tee "$state/$host.act"
+      rc=$?
+      set -e
+      sed -n 's/.*the following units failed: //p' "$state/$host.act" > "$state/$host.units" || true
+      rm -f "$state/$host.act"
+      return $rc
+    }
     backup() {
       if [ "$host" = hacktop ]; then
         echo "== hacktop: world backup first"
@@ -763,13 +776,13 @@ let
         run "$su$out/bin/switch-to-configuration dry-activate" 2>&1 | grep -E "would (stop|restart|start)" || true
         backup
         echo "== switch"
-        run "$su$sw/nix-env -p $P --set $out && $su$out/bin/switch-to-configuration switch"
+        activate "$su$sw/nix-env -p $P --set $out && $su$out/bin/switch-to-configuration switch"
         ;;
       test)
         build
         backup
         echo "== test (the boot default is unchanged; a reboot undoes this)"
-        run "$su$out/bin/switch-to-configuration test"
+        activate "$su$out/bin/switch-to-configuration test"
         ;;
       boot)
         build
@@ -791,7 +804,7 @@ let
         run "test -e $P-$n-link" || { echo "no generation $n on $host"; exit 1; }
         backup
         echo "== switch to generation $n"
-        run "$su$sw/nix-env -p $P --switch-generation $n && $su\$(readlink -f $P-$n-link)/bin/switch-to-configuration switch"
+        activate "$su$sw/nix-env -p $P --switch-generation $n && $su\$(readlink -f $P-$n-link)/bin/switch-to-configuration switch"
         ;;
       reboot)
         backup
@@ -808,7 +821,10 @@ let
     op="''${inst#"$host"}"
     op="''${op#-}"
     f="/var/lib/deckd-deploy/$host.result"
-    echo "$INVOCATION_ID $SERVICE_RESULT $EXIT_STATUS ''${op:-switch}" > "$f.tmp"
+    res=$SERVICE_RESULT
+    # exit 4 from switch-to-configuration: switched, but a unit failed
+    [ "$res" = exit-code ] && [ "$EXIT_STATUS" = 4 ] && res=warn
+    echo "$INVOCATION_ID $res $EXIT_STATUS ''${op:-switch}" > "$f.tmp"
     mv "$f.tmp" "$f"
   '';
 
