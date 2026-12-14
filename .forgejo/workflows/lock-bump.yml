@@ -16,7 +16,7 @@ name: flake-lock-bump
 
 on:
   schedule:
-    - cron: "0 5 * * 1" # Mondays 05:00
+    - cron: "0 11 * * 1" # Mondays 11:00 UTC = 3 AM Pacific (4 AM during PDT)
   workflow_dispatch:
 
 concurrency:
